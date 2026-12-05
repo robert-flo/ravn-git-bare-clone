@@ -180,12 +180,41 @@ ensure_fetch_refspec() {
   git --git-dir="$bare_dir" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
 }
 
+# True when every child checkout .git already names bare_dir (half-migrated rename).
+children_already_on_bare() {
+  local bare_dir=$1
+  local worktrees_dir=$2
+  local child=""
+  local child_git=""
+  local child_ptr=""
+  local saw_child=0
+
+  shopt -s nullglob
+  for child in "$worktrees_dir"/*/; do
+    child_git="${child%/}/.git"
+    [[ -f $child_git ]] || continue
+    saw_child=1
+    child_ptr="$(< "$child_git")"
+    child_ptr="${child_ptr//$'\r'/}"
+    case $child_ptr in
+      "gitdir: $bare_dir" | "gitdir: $bare_dir"/*) ;;
+      *)
+        shopt -u nullglob
+        return 1
+        ;;
+    esac
+  done
+  shopt -u nullglob
+  ((saw_child == 1))
+}
+
 ensure_worktrees_root() {
   local bare_dir=$1
   local worktrees_dir=$2
   local gitfile=""
   local expected=""
   local current=""
+  local pointed=""
 
   mkdir -p "$worktrees_dir"
   gitfile="$worktrees_dir/.git"
@@ -195,7 +224,17 @@ ensure_worktrees_root() {
     current="$(< "$gitfile")"
     current="${current//$'\r'/}"
     if [[ $current != "$expected" ]]; then
-      die "Worktrees root ${GRAY}$worktrees_dir${NC} points to a different bare (${GRAY}$current${NC})"
+      # Heal-only: expected bare exists, pointed-to bare is missing, children already on expected.
+      pointed="${current#gitdir: }"
+      # Trim leading whitespace after the gitdir: prefix.
+      pointed="${pointed#"${pointed%%[![:space:]]*}"}"
+      if [[ -d $bare_dir && -n $pointed && ! -e $pointed ]] &&
+        children_already_on_bare "$bare_dir" "$worktrees_dir"; then
+        print_warn "Healing stale worktrees-root .git ${GRAY}($current → $expected)${NC}"
+        printf '%s\n' "$expected" > "$gitfile"
+      else
+        die "Worktrees root ${GRAY}$worktrees_dir${NC} points to a different bare (${GRAY}$current${NC})"
+      fi
     fi
   elif [[ -e $gitfile ]]; then
     die "Worktrees root ${GRAY}$worktrees_dir/.git${NC} exists but is not a gitdir file"
