@@ -186,6 +186,7 @@ ensure_worktrees_root() {
   local gitfile=""
   local expected=""
   local current=""
+  local pointed=""
 
   mkdir -p "$worktrees_dir"
   gitfile="$worktrees_dir/.git"
@@ -195,7 +196,15 @@ ensure_worktrees_root() {
     current="$(< "$gitfile")"
     current="${current//$'\r'/}"
     if [[ $current != "$expected" ]]; then
-      die "Worktrees root ${GRAY}$worktrees_dir${NC} points to a different bare (${GRAY}$current${NC})"
+      # Heal-only: expected bare exists, pointed-to bare is missing (stale rename).
+      pointed="${current#gitdir: }"
+      pointed="${pointed#"${pointed%%[![:space:]]*}"}"
+      if [[ -d $bare_dir && -n $pointed && ! -e $pointed ]]; then
+        print_warn "Healing stale worktrees-root .git ${GRAY}($current → $expected)${NC}"
+        printf '%s\n' "$expected" > "$gitfile"
+      else
+        die "Worktrees root ${GRAY}$worktrees_dir${NC} points to a different bare (${GRAY}$current${NC})"
+      fi
     fi
   elif [[ -e $gitfile ]]; then
     die "Worktrees root ${GRAY}$worktrees_dir/.git${NC} exists but is not a gitdir file"
