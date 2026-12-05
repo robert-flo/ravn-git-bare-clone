@@ -1,0 +1,377 @@
+#!/usr/bin/env bash
+# Rename-migrate helpers for ravn-wt clone: discover old bare/worktrees paths,
+# confirm with gh when available, safe mv + gitdir rewrite, or die with remediation.
+# Sourced by runtime/scripts/clone. Relies on presentation helpers (die, print_*).
+
+# Normalize a clone URL / owner/repo / path to a comparable identity string.
+# GitHub forms → owner/repo (lowercase). Local / file URLs → realpath of the repo.
+normalize_remote_identity() {
+  local raw=$1
+  local cleaned=""
+
+  cleaned="${raw%.git}"
+  cleaned="${cleaned%/}"
+  case "$cleaned" in
+    git@github.com:*)
+      cleaned="${cleaned#git@github.com:}"
+      printf '%s\n' "${cleaned,,}"
+      return 0
+      ;;
+    https://github.com/* | http://github.com/*)
+      cleaned="${cleaned#https://github.com/}"
+      cleaned="${cleaned#http://github.com/}"
+      cleaned="${cleaned#github.com/}"
+      printf '%s\n' "${cleaned,,}"
+      return 0
+      ;;
+    ssh://git@github.com/*)
+      cleaned="${cleaned#ssh://git@github.com/}"
+      printf '%s\n' "${cleaned,,}"
+      return 0
+      ;;
+  esac
+
+  if [[ $cleaned == /* || $cleaned == ./* || $cleaned == ../* || $cleaned == file://* ]]; then
+    cleaned="${cleaned#file://}"
+    if [[ -e $cleaned || -e ${cleaned}.git ]]; then
+      [[ -e $cleaned ]] || cleaned="${cleaned}.git"
+      realpath -m -- "$cleaned"
+      return 0
+    fi
+  fi
+
+  # owner/repo without host
+  if [[ $cleaned == */* && $cleaned != */*/* ]]; then
+    printf '%s\n' "${cleaned,,}"
+    return 0
+  fi
+
+  printf '%s\n' "$cleaned"
+}
+
+bare_remote_identity() {
+  local bare_dir=$1
+  local url=""
+
+  url="$(git --git-dir="$bare_dir" config --get remote.origin.url 2> /dev/null || true)"
+  [[ -n $url ]] || return 1
+  normalize_remote_identity "$url"
+}
+
+# Collect BARE_HOME/*.git (except new_bare) whose origin identity matches wanted.
+# Prints absolute bare paths, one per line.
+find_bares_matching_identity() {
+  local wanted=$1
+  local new_bare=$2
+  local candidate=""
+  local identity=""
+
+  shopt -s nullglob
+  for candidate in "$BARE_HOME"/*.git; do
+    candidate="$(realpath -m -- "$candidate")"
+    [[ $candidate == "$new_bare" ]] && continue
+    [[ -d $candidate ]] || continue
+    identity="$(bare_remote_identity "$candidate" || true)"
+    [[ -n $identity && $identity == "$wanted" ]] || continue
+    printf '%s\n' "$candidate"
+  done
+  shopt -u nullglob
+}
+
+# Find worktrees roots under worktrees_base (except new_wt) whose .git points at old_bare.
+find_worktrees_pointing_at_bare() {
+  local old_bare=$1
+  local new_wt=$2
+  local worktrees_base=$3
+  local candidate=""
+  local gitfile=""
+  local current=""
+
+  shopt -s nullglob
+  for candidate in "$worktrees_base"/*/; do
+    candidate="$(realpath -m -- "${candidate%/}")"
+    [[ $candidate == "$new_wt" ]] && continue
+    gitfile="$candidate/.git"
+    [[ -f $gitfile ]] || continue
+    current="$(< "$gitfile")"
+    current="${current//$'\r'/}"
+    case $current in
+      "gitdir: $old_bare" | "gitdir: $old_bare"/*)
+        printf '%s\n' "$candidate"
+        ;;
+    esac
+  done
+  shopt -u nullglob
+}
+
+# Also match worktrees folder named after the old bare basename.
+find_worktrees_named_like_bare() {
+  local old_bare=$1
+  local new_wt=$2
+  local worktrees_base=$3
+  local old_name=""
+  local candidate=""
+
+  old_name="$(basename "$old_bare" .git)"
+  candidate="$(realpath -m -- "$worktrees_base/$old_name")"
+  [[ $candidate == "$new_wt" ]] && return 0
+  [[ -e $candidate ]] || return 0
+  printf '%s\n' "$candidate"
+}
+
+gh_available() {
+  command_exists gh
+}
+
+# Confirm old_name → new_name for owner via gh. Exit 0 only when gh affirms the rename.
+# Fake-friendly: reads `gh api repos/<owner>/<old_name>` JSON `.name` / `.full_name`
+# or a `X-Renamed-To: owner/new` header style line from stdout.
+gh_confirm_repo_rename() {
+  local owner=$1
+  local old_name=$2
+  local new_name=$3
+  local out=""
+  local full=""
+
+  gh_available || return 1
+
+  out="$(gh api "repos/${owner}/${old_name}" 2> /dev/null || true)"
+  if [[ -n $out ]]; then
+    full="$(printf '%s' "$out" | jq -r '.full_name // .name // empty' 2> /dev/null || true)"
+    full="${full,,}"
+    if [[ $full == "${owner,,}/${new_name,,}" || $full == "${new_name,,}" ]]; then
+      return 0
+    fi
+    # Some stubs print: RENAMED_TO owner/new_name
+    if printf '%s\n' "$out" | grep -Eiq "^RENAMED_TO[[:space:]]+${owner}/${new_name}$"; then
+      return 0
+    fi
+  fi
+
+  # Fallback: new repo exists and reports previous name
+  out="$(gh api "repos/${owner}/${new_name}" 2> /dev/null || true)"
+  if [[ -n $out ]]; then
+    if printf '%s\n' "$out" | grep -Eiq "\"(name|full_name)\"[[:space:]]*:[[:space:]]*\"(${new_name}|${owner}/${new_name})\""; then
+      if printf '%s\n' "$out" | grep -Eiq "RENAMED_FROM[[:space:]]+${owner}/${old_name}|\"previous_name\"[[:space:]]*:[[:space:]]*\"${old_name}\""; then
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+rewrite_file_gitdir_prefix() {
+  local file=$1
+  local old_bare=$2
+  local new_bare=$3
+  local content=""
+
+  [[ -f $file ]] || return 0
+  content="$(< "$file")"
+  content="${content//$'\r'/}"
+  case $content in
+    "gitdir: $old_bare" | "gitdir: $old_bare"/*)
+      printf '%s\n' "${content/"gitdir: $old_bare"/"gitdir: $new_bare"}" > "$file"
+      ;;
+  esac
+}
+
+rewrite_gitdirs_after_bare_mv() {
+  local old_bare=$1
+  local new_bare=$2
+  local worktrees_dir=$3
+  local child=""
+  local admin=""
+
+  rewrite_file_gitdir_prefix "$worktrees_dir/.git" "$old_bare" "$new_bare"
+
+  shopt -s nullglob
+  for child in "$worktrees_dir"/*/; do
+    rewrite_file_gitdir_prefix "${child%/}/.git" "$old_bare" "$new_bare"
+  done
+  for admin in "$new_bare"/worktrees/*/gitdir; do
+    [[ -f $admin ]] || continue
+    # gitdir files inside bare admin point at checkout paths — leave unless they embed old bare
+    if grep -Fq "$old_bare" "$admin" 2> /dev/null; then
+      sed -i "s|$old_bare|$new_bare|g" "$admin"
+    fi
+  done
+  shopt -u nullglob
+}
+
+die_rename_collision() {
+  local dest=$1
+  local detail=$2
+
+  die "Rename migrate blocked: destination ${GRAY}$dest${NC} is occupied ($detail). Remediation: move or remove the conflicting bare/worktrees, or clone the new name into a free path; never overwrite."
+}
+
+die_rename_ambiguous() {
+  local wanted=$1
+
+  die "Rename migrate blocked: multiple local bares match ${GRAY}$wanted${NC} and gh is unavailable or did not confirm. Remediation: leave only one matching bare, install/auth gh so it can confirm old→new, or migrate paths manually."
+}
+
+die_rename_unconfirmed() {
+  local old_name=$1
+  local new_name=$2
+
+  die "Rename migrate blocked: gh did not confirm ${GRAY}$old_name → $new_name${NC}. Remediation: verify the GitHub rename, fix gh auth, or migrate bare/worktrees manually."
+}
+
+# Bares whose remote identity is owner/<other> (same owner, different repo name).
+# Used when the remote still has the pre-rename name; gh confirm happens later.
+find_bares_same_owner_different_name() {
+  local owner=$1
+  local new_name=$2
+  local new_bare=$3
+  local candidate=""
+  local identity=""
+  local cand_owner=""
+  local cand_repo=""
+
+  shopt -s nullglob
+  for candidate in "$BARE_HOME"/*.git; do
+    candidate="$(realpath -m -- "$candidate")"
+    [[ $candidate == "$new_bare" ]] && continue
+    [[ -d $candidate ]] || continue
+    identity="$(bare_remote_identity "$candidate" || true)"
+    [[ $identity == */* && $identity != /* ]] || continue
+    cand_owner="${identity%%/*}"
+    cand_repo="${identity#*/}"
+    [[ ${cand_owner,,} == "${owner,,}" ]] || continue
+    [[ ${cand_repo,,} != "${new_name,,}" ]] || continue
+    printf '%s\n' "$candidate"
+  done
+  shopt -u nullglob
+}
+
+# When remotes are not yet GitHub-shaped, gh can still point basename old→new.
+find_bares_via_gh_basename() {
+  local owner=$1
+  local new_name=$2
+  local new_bare=$3
+  local candidate=""
+  local old_name=""
+
+  gh_available || return 0
+  shopt -s nullglob
+  for candidate in "$BARE_HOME"/*.git; do
+    candidate="$(realpath -m -- "$candidate")"
+    [[ $candidate == "$new_bare" ]] && continue
+    [[ -d $candidate ]] || continue
+    old_name="$(basename "$candidate" .git)"
+    [[ ${old_name,,} == "${new_name,,}" ]] && continue
+    if gh_confirm_repo_rename "$owner" "$old_name" "$new_name"; then
+      printf '%s\n' "$candidate"
+    fi
+  done
+  shopt -u nullglob
+}
+
+# Attempt migrate into new_bare / new_wt when the requested name is missing locally
+# but an old bare with the same remote identity exists. No-op when nothing to do.
+# Returns 0 always on success/no-op; dies on collision / ambiguity / unconfirmed.
+maybe_migrate_renamed_repository() {
+  local repository=$1
+  local bare_dir=$2
+  local worktrees_dir=$3
+  local worktrees_base=$4
+  local wanted=""
+  local -a candidates=()
+  local old_bare=""
+  local old_wt=""
+  local -a old_wts=()
+  local owner=""
+  local old_name=""
+  local new_name=""
+  local identity_line=""
+  local same=0
+  local is_github=0
+
+  wanted="$(normalize_remote_identity "$(normalize_repository "$repository")")"
+  new_name="$(basename "$bare_dir" .git)"
+
+  # Destination bare exists: only collide when it is a *different* remote identity.
+  if [[ -d $bare_dir ]]; then
+    identity_line="$(bare_remote_identity "$bare_dir" || true)"
+    if [[ -n $identity_line && $identity_line != "$wanted" ]]; then
+      die_rename_collision "$bare_dir" "different remote identity $identity_line"
+    fi
+    # Same identity already at new path — heal-only / sync path handles the rest.
+    return 0
+  fi
+
+  mapfile -t candidates < <(find_bares_matching_identity "$wanted" "$bare_dir")
+
+  if [[ $wanted == */* && $wanted != /* ]]; then
+    is_github=1
+    owner="${wanted%%/*}"
+  fi
+
+  # Discovery: remotes still on the old name, or gh basename old→new.
+  if ((${#candidates[@]} == 0 && is_github == 1)); then
+    mapfile -t candidates < <(find_bares_same_owner_different_name "$owner" "$new_name" "$bare_dir")
+    if ((${#candidates[@]} == 0)); then
+      mapfile -t candidates < <(find_bares_via_gh_basename "$owner" "$new_name" "$bare_dir")
+    fi
+  fi
+
+  ((${#candidates[@]} == 0)) && return 0
+
+  if ((${#candidates[@]} > 1)); then
+    die_rename_ambiguous "$wanted"
+  fi
+
+  old_bare="${candidates[0]}"
+  old_name="$(basename "$old_bare" .git)"
+  identity_line="$(bare_remote_identity "$old_bare" || true)"
+
+  mapfile -t old_wts < <(
+    {
+      find_worktrees_pointing_at_bare "$old_bare" "$worktrees_dir" "$worktrees_base"
+      find_worktrees_named_like_bare "$old_bare" "$worktrees_dir" "$worktrees_base"
+    } | awk 'NF' | sort -u
+  )
+
+  # Collision: new worktrees path exists and is not the old path we're moving
+  if [[ -e $worktrees_dir ]]; then
+    same=0
+    for old_wt in "${old_wts[@]}"; do
+      [[ $old_wt == "$worktrees_dir" ]] && same=1
+    done
+    if ((same == 0)); then
+      die_rename_collision "$worktrees_dir" "path already exists"
+    fi
+  fi
+
+  # gh guardrail only for risky mv: bare remote still names the old repo.
+  # When origin identity already equals the requested repo, local trail is enough
+  # (gh optional; a broken gh on PATH must not block unambiguous local migrate).
+  if ((is_github == 1)) && [[ $identity_line != "$wanted" ]]; then
+    if ! gh_available || ! gh_confirm_repo_rename "$owner" "$old_name" "$new_name"; then
+      die_rename_unconfirmed "$old_name" "$new_name"
+    fi
+    print_info "gh confirmed rename ${GRAY}$owner/$old_name → $owner/$new_name${NC}"
+  else
+    print_info "Migrating unambiguous local bare ${GRAY}$old_bare → $bare_dir${NC}"
+  fi
+
+  print_warn "Moving bare ${GRAY}$old_bare → $bare_dir${NC}"
+  mv -- "$old_bare" "$bare_dir"
+
+  for old_wt in "${old_wts[@]}"; do
+    if [[ $old_wt != "$worktrees_dir" && -e $old_wt ]]; then
+      if [[ -e $worktrees_dir ]]; then
+        die_rename_collision "$worktrees_dir" "cannot move $old_wt"
+      fi
+      print_warn "Moving worktrees ${GRAY}$old_wt → $worktrees_dir${NC}"
+      mv -- "$old_wt" "$worktrees_dir"
+    fi
+  done
+
+  if [[ -d $worktrees_dir ]]; then
+    rewrite_gitdirs_after_bare_mv "$old_bare" "$bare_dir" "$worktrees_dir"
+    print_success "Rewrote gitdir pointers for ${GRAY}$worktrees_dir${NC}"
+  fi
+}
