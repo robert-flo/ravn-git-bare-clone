@@ -22,6 +22,8 @@ fi
 source "$RUNTIME_DIR/lib/lifecycle.sh"
 # shellcheck disable=SC1091
 source "$RUNTIME_DIR/lib/prune.sh"
+# shellcheck disable=SC1091
+source "$RUNTIME_DIR/lib/rename_migrate.sh"
 
 # ┌──────────────────────────────────────────────────────────────────────────────┐
 # │ Configuration                                                                │
@@ -363,6 +365,9 @@ clone_repository() {
   mkdir -p "$BARE_HOME" "$worktrees_base"
   bare_dir="$(realpath -m -- "$bare_dir")"
   worktrees_dir="$(realpath -m -- "$worktrees_dir")"
+
+  # Rename migrate (old bare/worktrees → requested name) before sync/skip/fresh-clone.
+  maybe_migrate_renamed_repository "$repository" "$bare_dir" "$worktrees_dir" "$worktrees_base"
 
   if [[ ! -d $bare_dir && -e $worktrees_dir ]]; then
     print_warn "YA EXISTE worktrees sin bare: $worktrees_dir (omitido)"
