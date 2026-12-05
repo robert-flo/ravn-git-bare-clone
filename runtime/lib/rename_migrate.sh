@@ -3,8 +3,15 @@
 # confirm with gh when available, safe mv + gitdir rewrite, or die with remediation.
 # Sourced by runtime/scripts/clone. Relies on presentation helpers (die, print_*).
 
+if [[ ${_RENAME_MIGRATE_SOURCED:-0} -eq 1 ]]; then
+  # shellcheck disable=SC2317
+  return 0 2> /dev/null || exit 0
+fi
+readonly _RENAME_MIGRATE_SOURCED=1
+
 # Normalize a clone URL / owner/repo / path to a comparable identity string.
-# GitHub forms → owner/repo (lowercase). Local / file URLs → realpath of the repo.
+# GitHub forms (github.com and common SSH host aliases) → owner/repo (lowercase).
+# Local / file URLs → realpath of the repo.
 normalize_remote_identity() {
   local raw=$1
   local cleaned=""
@@ -12,8 +19,16 @@ normalize_remote_identity() {
   cleaned="${raw%.git}"
   cleaned="${cleaned%/}"
   case "$cleaned" in
-    git@github.com:*)
+    git@github.com:* | git@github:*)
       cleaned="${cleaned#git@github.com:}"
+      cleaned="${cleaned#git@github:}"
+      printf '%s\n' "${cleaned,,}"
+      return 0
+      ;;
+    # SSH host aliases commonly used in ~/.ssh/config (e.g. git@gh:owner/repo).
+    git@gh:* | git@github.com-*:*)
+      cleaned="${cleaned#git@}"
+      cleaned="${cleaned#*:}"
       printf '%s\n' "${cleaned,,}"
       return 0
       ;;
@@ -124,8 +139,8 @@ gh_available() {
 }
 
 # Confirm old_name → new_name for owner via gh. Exit 0 only when gh affirms the rename.
-# Fake-friendly: reads `gh api repos/<owner>/<old_name>` JSON `.name` / `.full_name`
-# or a `X-Renamed-To: owner/new` header style line from stdout.
+# Accepts real `gh api` JSON (`.full_name` / `.name`) and test stubs that print
+# `RENAMED_TO owner/new` or include `"previous_name":"old"`.
 gh_confirm_repo_rename() {
   local owner=$1
   local old_name=$2
