@@ -35,7 +35,8 @@ Launcher y runtime modular de clonación bare y gestión de worktrees para Arch 
 │   │   ├── global_fn.sh          # Librería global de utilidades (100644)
 │   │   ├── lifecycle.sh          # Captura de señales y cleanup
 │   │   ├── presentation.sh       # Formateo de terminal y presentación
-│   │   └── prune.sh              # Poda segura de worktrees y ramas huérfanas
+│   │   ├── prune.sh              # Poda segura de worktrees y ramas huérfanas
+│   │   └── rename_migrate.sh     # Migración segura bare/worktrees tras rename remoto
 │   └── scripts/
 │       ├── clone                 # Implementación del comando clone
 │       ├── create                # Implementación del comando create
@@ -47,7 +48,9 @@ Launcher y runtime modular de clonación bare y gestión de worktrees para Arch 
     ├── test-completion.sh
     ├── test-git-bare-clone-batch.sh
     ├── test-git-bare-clone-defaults.sh
+    ├── test-git-bare-clone-heal-stale-root.sh
     ├── test-git-bare-clone-prune.sh
+    ├── test-git-bare-clone-rename-migrate.sh
     ├── test-git-bare-clone-sync.sh
     ├── test-git-worktree-base.sh
     ├── test-git-worktree-parallel.sh
