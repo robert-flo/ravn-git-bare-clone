@@ -180,8 +180,8 @@ export PATH="$CASE4/bin:/usr/bin:/bin"
 "$BIN" clone "$ORIGIN4" > "$CASE4/first.out"
 mv -- "$BARE_HOME/upstream.git" "$BARE_HOME/old-repo.git"
 mv -- "$WORKTREES_HOME/upstream" "$WORKTREES_HOME/old-repo"
-# Identity already matches wanted (acme/new-repo); gh is on PATH but rejects → die, no mv.
-git --git-dir="$BARE_HOME/old-repo.git" remote set-url origin "git@github.com:acme/new-repo.git"
+# Risky path: remote still on old GitHub name; gh on PATH rejects confirm → die, no mv.
+git --git-dir="$BARE_HOME/old-repo.git" remote set-url origin "git@github.com:acme/old-repo.git"
 printf 'gitdir: %s\n' "$(realpath "$BARE_HOME/old-repo.git")" > "$WORKTREES_HOME/old-repo/.git"
 
 set +e

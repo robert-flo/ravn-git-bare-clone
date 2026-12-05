@@ -219,8 +219,35 @@ die_rename_unconfirmed() {
   die "Rename migrate blocked: gh did not confirm ${GRAY}$old_name → $new_name${NC}. Remediation: verify the GitHub rename, fix gh auth, or migrate bare/worktrees manually."
 }
 
-# When origin still has the old name, ask gh which local bares are old→new.
-find_bares_via_gh_rename() {
+# Bares whose remote identity is owner/<other> (same owner, different repo name).
+# Used when the remote still has the pre-rename name; gh confirm happens later.
+find_bares_same_owner_different_name() {
+  local owner=$1
+  local new_name=$2
+  local new_bare=$3
+  local candidate=""
+  local identity=""
+  local cand_owner=""
+  local cand_repo=""
+
+  shopt -s nullglob
+  for candidate in "$BARE_HOME"/*.git; do
+    candidate="$(realpath -m -- "$candidate")"
+    [[ $candidate == "$new_bare" ]] && continue
+    [[ -d $candidate ]] || continue
+    identity="$(bare_remote_identity "$candidate" || true)"
+    [[ $identity == */* && $identity != /* ]] || continue
+    cand_owner="${identity%%/*}"
+    cand_repo="${identity#*/}"
+    [[ ${cand_owner,,} == "${owner,,}" ]] || continue
+    [[ ${cand_repo,,} != "${new_name,,}" ]] || continue
+    printf '%s\n' "$candidate"
+  done
+  shopt -u nullglob
+}
+
+# When remotes are not yet GitHub-shaped, gh can still point basename old→new.
+find_bares_via_gh_basename() {
   local owner=$1
   local new_name=$2
   local new_bare=$3
@@ -234,7 +261,7 @@ find_bares_via_gh_rename() {
     [[ $candidate == "$new_bare" ]] && continue
     [[ -d $candidate ]] || continue
     old_name="$(basename "$candidate" .git)"
-    [[ $old_name == "$new_name" ]] && continue
+    [[ ${old_name,,} == "${new_name,,}" ]] && continue
     if gh_confirm_repo_rename "$owner" "$old_name" "$new_name"; then
       printf '%s\n' "$candidate"
     fi
@@ -282,9 +309,12 @@ maybe_migrate_renamed_repository() {
     owner="${wanted%%/*}"
   fi
 
-  # gh discovery: remotes still on the old name.
+  # Discovery: remotes still on the old name, or gh basename old→new.
   if ((${#candidates[@]} == 0 && is_github == 1)); then
-    mapfile -t candidates < <(find_bares_via_gh_rename "$owner" "$new_name" "$bare_dir")
+    mapfile -t candidates < <(find_bares_same_owner_different_name "$owner" "$new_name" "$bare_dir")
+    if ((${#candidates[@]} == 0)); then
+      mapfile -t candidates < <(find_bares_via_gh_basename "$owner" "$new_name" "$bare_dir")
+    fi
   fi
 
   ((${#candidates[@]} == 0)) && return 0
@@ -315,16 +345,11 @@ maybe_migrate_renamed_repository() {
     fi
   fi
 
-  # gh guardrail before risky mv when the bare remote still uses the old name.
-  # If origin identity already equals the requested repo, local trail is enough.
+  # gh guardrail only for risky mv: bare remote still names the old repo.
+  # When origin identity already equals the requested repo, local trail is enough
+  # (gh optional; a broken gh on PATH must not block unambiguous local migrate).
   if ((is_github == 1)) && [[ $identity_line != "$wanted" ]]; then
     if ! gh_available || ! gh_confirm_repo_rename "$owner" "$old_name" "$new_name"; then
-      die_rename_unconfirmed "$old_name" "$new_name"
-    fi
-    print_info "gh confirmed rename ${GRAY}$owner/$old_name → $owner/$new_name${NC}"
-  elif ((is_github == 1)) && gh_available; then
-    # Optional confirm when gh is present even if remote already matches.
-    if ! gh_confirm_repo_rename "$owner" "$old_name" "$new_name"; then
       die_rename_unconfirmed "$old_name" "$new_name"
     fi
     print_info "gh confirmed rename ${GRAY}$owner/$old_name → $owner/$new_name${NC}"
