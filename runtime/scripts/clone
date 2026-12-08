@@ -349,6 +349,8 @@ clone_repository() {
   local bare_dir=""
   local worktrees_dir=""
   local bare_existed=0
+  local scoped_paths=""
+  local scoped=0
   local total_steps=5
   local -a branches=()
   local -a created=()
@@ -367,7 +369,15 @@ clone_repository() {
   worktrees_dir="$(realpath -m -- "$worktrees_dir")"
 
   # Rename migrate (old bare/worktrees → requested name) before sync/skip/fresh-clone.
-  maybe_migrate_renamed_repository "$repository" "$bare_dir" "$worktrees_dir" "$worktrees_base"
+  # If the flat name belongs to another owner, namespace by owner instead of dying.
+  if scoped_paths="$(owner_scoped_paths "$repository" "$bare_dir" "$worktrees_dir" "$worktrees_base")"; then
+    IFS=$'\t' read -r bare_dir worktrees_dir <<< "$scoped_paths"
+    bare_dir="$(realpath -m -- "$bare_dir")"
+    worktrees_dir="$(realpath -m -- "$worktrees_dir")"
+    scoped=1
+    print_warn "Nombre plano ocupado por otro dueño; uso rutas por dueño: ${GRAY}$bare_dir${NC}"
+  fi
+  maybe_migrate_renamed_repository "$repository" "$bare_dir" "$worktrees_dir" "$worktrees_base" "$scoped"
 
   if [[ ! -d $bare_dir && -e $worktrees_dir ]]; then
     print_warn "YA EXISTE worktrees sin bare: $worktrees_dir (omitido)"
