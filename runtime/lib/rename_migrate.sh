@@ -128,6 +128,46 @@ owner_scoped_paths() {
   printf '%s\t%s\n' "$(dirname "$bare_dir")/$owner/$repo_name.git" "$worktrees_base/$owner/$repo_name"
 }
 
+# Reuse an already-existing bare nested under BARE_HOME (e.g.
+# <owner>/<repo>.git or <owner>-<repo>/<repo>.git) when its remote identity
+# matches the requested repo and the flat bare does not exist. Flat names stay
+# canonical; this only preserves explicit owner namespaces.
+# Prints "<bare>\t<worktrees>" for a single match; returns 1 otherwise.
+existing_nested_paths() {
+  local repository=$1
+  local bare_dir=$2
+  local worktrees_base=$3
+  local wanted=""
+  local candidate=""
+  local identity=""
+  local rel=""
+  local bare_home_abs=""
+  local -a matches=()
+
+  [[ -d $bare_dir ]] && return 1
+  wanted="$(normalize_remote_identity "$(normalize_repository "$repository")")"
+  [[ $wanted == */* && $wanted != /* ]] || return 1
+  bare_home_abs="$(realpath -m -- "$BARE_HOME")"
+
+  shopt -s globstar nullglob
+  for candidate in "$BARE_HOME"/**/*.git; do
+    candidate="$(realpath -m -- "$candidate")"
+    [[ $candidate == "$bare_dir" ]] && continue
+    [[ -d $candidate ]] || continue
+    # Only nested candidates: skip the flat BARE_HOME/<repo>.git namespace.
+    [[ $(dirname "$candidate") != "$bare_home_abs" ]] || continue
+    identity="$(bare_remote_identity "$candidate" || true)"
+    [[ $identity == "$wanted" ]] || continue
+    matches+=("$candidate")
+  done
+  shopt -u globstar nullglob
+
+  ((${#matches[@]} == 1)) || return 1
+  rel="${matches[0]#"$bare_home_abs"/}"
+  rel="${rel%.git}"
+  printf '%s\t%s\n' "${matches[0]}" "$worktrees_base/$rel"
+}
+
 # Collect BARE_HOME/*.git (except new_bare) whose origin identity matches wanted.
 # Prints absolute bare paths, one per line.
 find_bares_matching_identity() {
