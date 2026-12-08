@@ -350,6 +350,7 @@ clone_repository() {
   local worktrees_dir=""
   local bare_existed=0
   local scoped_paths=""
+  local reused_paths=""
   local scoped=0
   local total_steps=5
   local -a branches=()
@@ -376,6 +377,12 @@ clone_repository() {
     worktrees_dir="$(realpath -m -- "$worktrees_dir")"
     scoped=1
     print_warn "Nombre plano ocupado por otro dueño; uso rutas por dueño: ${GRAY}$bare_dir${NC}"
+  elif reused_paths="$(existing_nested_paths "$repository" "$bare_dir" "$worktrees_base")"; then
+    IFS=$'\t' read -r bare_dir worktrees_dir <<< "$reused_paths"
+    bare_dir="$(realpath -m -- "$bare_dir")"
+    worktrees_dir="$(realpath -m -- "$worktrees_dir")"
+    scoped=1
+    print_info "Reutilizo el bare anidado por dueño: ${GRAY}$bare_dir${NC}"
   fi
   maybe_migrate_renamed_repository "$repository" "$bare_dir" "$worktrees_dir" "$worktrees_base" "$scoped"
 

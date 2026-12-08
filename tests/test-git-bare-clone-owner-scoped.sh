@@ -81,4 +81,19 @@ git -C "$SCOPED_WT/master" rev-parse HEAD > /dev/null || fail "scoped worktree n
 grep -Eiq 'No new worktrees needed|Already present' "$CASE/second.out" ||
   fail "second scoped clone should be idempotent"
 
+# ── Case 2: existing nested bare is reused, not treated as a rename ──────────
+CASE2="$TEST_ROOT/nested"
+mkdir -p "$CASE2/home" "$CASE2/bare/acme" "$CASE2/work"
+export BARE_HOME="$CASE2/bare" WORKTREES_HOME="$CASE2/work" HOME="$CASE2/home"
+export PATH="$CASE/bin:/usr/bin:/bin"
+
+git clone --bare "$ORIGIN" "$CASE2/bare/acme/repo.git" > /dev/null 2>&1
+git --git-dir="$CASE2/bare/acme/repo.git" remote set-url origin "git@github.com:acme/repo.git"
+
+"$BIN" clone acme/repo > "$CASE2/out" 2> "$CASE2/err" ||
+  fail "nested reuse should exit 0; stderr=$(tr '\n' ' ' < "$CASE2/err")"
+[[ ! -e $BARE_HOME/repo.git ]] || fail "nested reuse must not create a flat duplicate"
+[[ -d $WORKTREES_HOME/acme/repo/master ]] || fail "worktrees not derived from nested bare path"
+grep -q 'anidado' "$CASE2/out" || fail "expected nested-reuse message"
+
 printf 'ravn-git-bare-clone owner-scoped paths: passed\n'
