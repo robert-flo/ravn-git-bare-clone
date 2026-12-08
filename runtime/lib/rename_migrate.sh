@@ -73,6 +73,61 @@ bare_remote_identity() {
   normalize_remote_identity "$url"
 }
 
+# When the flat bare/worktrees name is already taken by a *different owner*,
+# namespace the paths under the owner: <bare-base>/<owner>/<repo>.git and
+# <worktrees-base>/<owner>/<repo>. Same-owner conflicts stay with the
+# rename-migrate flow (they may be a genuine remote rename).
+# Prints "<bare>\t<worktrees>" on a rescope; returns 1 when no rescope applies.
+owner_scoped_paths() {
+  local repository=$1
+  local bare_dir=$2
+  local worktrees_dir=$3
+  local worktrees_base=$4
+  local wanted=""
+  local identity=""
+  local conflict=""
+  local owner=""
+  local repo_name=""
+  local gitfile=""
+  local pointer=""
+
+  wanted="$(normalize_remote_identity "$(normalize_repository "$repository")")"
+  [[ $wanted == */* && $wanted != /* ]] || return 1
+  owner="${wanted%%/*}"
+
+  if [[ -d $bare_dir ]]; then
+    identity="$(bare_remote_identity "$bare_dir" || true)"
+    if [[ -n $identity && $identity != "$wanted" ]]; then
+      conflict="$identity"
+    fi
+  fi
+
+  # No bare, but the flat worktrees root already belongs to another identity.
+  if [[ -z $conflict && -f $worktrees_dir/.git ]]; then
+    gitfile="$(< "$worktrees_dir/.git")"
+    gitfile="${gitfile//$'\r'/}"
+    case $gitfile in
+      "gitdir: "*)
+        pointer="${gitfile#gitdir: }"
+        pointer="${pointer%%/worktrees/*}"
+        if [[ -d $pointer ]]; then
+          identity="$(bare_remote_identity "$pointer" || true)"
+          if [[ -n $identity && $identity != "$wanted" ]]; then
+            conflict="$identity"
+          fi
+        fi
+        ;;
+    esac
+  fi
+
+  [[ -n $conflict ]] || return 1
+  # Same owner: likely a rename, let maybe_migrate_renamed_repository handle it.
+  [[ ${conflict%%/*} != "${owner,,}" ]] || return 1
+
+  repo_name="$(basename "$bare_dir" .git)"
+  printf '%s\t%s\n' "$(dirname "$bare_dir")/$owner/$repo_name.git" "$worktrees_base/$owner/$repo_name"
+}
+
 # Collect BARE_HOME/*.git (except new_bare) whose origin identity matches wanted.
 # Prints absolute bare paths, one per line.
 find_bares_matching_identity() {
@@ -292,6 +347,9 @@ maybe_migrate_renamed_repository() {
   local bare_dir=$2
   local worktrees_dir=$3
   local worktrees_base=$4
+  # scoped=1: paths live under <owner>/ because the flat name is another owner's.
+  # Skip same-owner rename discovery so unrelated flat bares are never moved.
+  local scoped=${5:-0}
   local wanted=""
   local -a candidates=()
   local old_bare=""
@@ -325,7 +383,9 @@ maybe_migrate_renamed_repository() {
   fi
 
   # Discovery: remotes still on the old name, or gh basename old→new.
-  if ((${#candidates[@]} == 0 && is_github == 1)); then
+  # Skipped for owner-scoped paths: the flat name belongs to another owner, so
+  # its bares are not rename candidates for this repository.
+  if ((${#candidates[@]} == 0 && is_github == 1 && scoped == 0)); then
     mapfile -t candidates < <(find_bares_same_owner_different_name "$owner" "$new_name" "$bare_dir")
     if ((${#candidates[@]} == 0)); then
       mapfile -t candidates < <(find_bares_via_gh_basename "$owner" "$new_name" "$bare_dir")
