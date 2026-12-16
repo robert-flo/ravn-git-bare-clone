@@ -27,7 +27,8 @@ show_help() {
     ravn-wt <command> [args]  Run command directly
     ravn-wt clone [options] <repo>
     ravn-wt clone --group <path> <repos...>
-    ravn-wt sync [--no-prune] <repo>
+    ravn-wt sync [--no-prune] [--ff-only] <repo>
+    ravn-wt sync --github [--dry-run] [--list] [--status]
 
   LOCATIONS
     Bare objects:  $BARE_HOME/<repo>.git   (default: /z-home-repos/.bare/<repo>.git)
@@ -45,7 +46,10 @@ HELP_EOF
     ravn-wt clone -b /custom/bare -w /custom/path user/repo
     ravn-wt clone --group /z-home-repos/repos/proj user/repo1 user/repo2
     ravn-wt sync user/repo
+    ravn-wt sync --ff-only user/repo
     ravn-wt sync --no-prune user/repo
+    ravn-wt sync --github --dry-run
+    ravn-wt sync --github --status
 
   ENVIRONMENT VARIABLES
     BARE_HOME       Ruta base para bare repos (<repo>.git)

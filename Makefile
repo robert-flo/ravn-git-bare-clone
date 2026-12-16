@@ -31,6 +31,8 @@ install:
 	install -m 644 runtime/lib/presentation.sh "$(DESTDIR)$(PREFIX)/runtime/lib/presentation.sh"
 	install -m 644 runtime/lib/prune.sh "$(DESTDIR)$(PREFIX)/runtime/lib/prune.sh"
 	install -m 644 runtime/lib/rename_migrate.sh "$(DESTDIR)$(PREFIX)/runtime/lib/rename_migrate.sh"
+	install -m 644 runtime/lib/ff_update.sh "$(DESTDIR)$(PREFIX)/runtime/lib/ff_update.sh"
+	install -m 644 runtime/lib/github_sync.sh "$(DESTDIR)$(PREFIX)/runtime/lib/github_sync.sh"
 	install -m 755 runtime/scripts/clone "$(DESTDIR)$(PREFIX)/runtime/scripts/clone"
 	install -m 755 runtime/scripts/sync "$(DESTDIR)$(PREFIX)/runtime/scripts/sync"
 	install -m 755 runtime/scripts/create "$(DESTDIR)$(PREFIX)/runtime/scripts/create"
