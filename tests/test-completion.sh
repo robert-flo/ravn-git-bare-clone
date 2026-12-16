@@ -62,6 +62,8 @@ require_output "$TEST_ROOT/bash-sync-opts" '--group'
 require_output "$TEST_ROOT/bash-sync-opts" '--no-prune'
 require_output "$TEST_ROOT/bash-sync-opts" '--ff-only'
 require_output "$TEST_ROOT/bash-sync-opts" '--github'
+require_output "$TEST_ROOT/bash-sync-opts" '--force'
+require_output "$TEST_ROOT/bash-sync-opts" '--cooldown'
 
 # Verify --help documents --no-prune, safety guards, and -D squash-merge rationale
 "$ROOT_DIR/ravn-wt" clone --help > "$TEST_ROOT/clone-help.out"
