@@ -1,12 +1,34 @@
 #!/usr/bin/env bash
 # Native GitHub fleet synchronization for ravn-wt (clone + fetch --prune +
-# prune clean orphans + safe --ff-only updates across all non-archived repos).
+# prune clean orphans + safe --ff-only updates + pushed_at cache + O(1)
+# ravn.githubId rename detection + shared multi-user cooldown).
 
 if [[ ${_GITHUB_SYNC_SOURCED:-0} -eq 1 ]]; then
   # shellcheck disable=SC2317
   return 0 2> /dev/null || exit 0
 fi
 readonly _GITHUB_SYNC_SOURCED=1
+
+# shellcheck disable=SC1091
+source "${RUNTIME_DIR}/lib/rename_migrate.sh"
+
+# Needed by owner_scoped_paths from rename_migrate.sh when sourced outside clone
+if ! declare -F normalize_repository > /dev/null 2>&1; then
+  normalize_repository() {
+    local repository=$1
+    case "$repository" in
+      git@* | http://* | https://* | file://* | /* | ./* | ../*) printf '%s\n' "$repository" ;;
+      */*)
+        if [[ $repository == *.git ]]; then
+          printf 'git@github.com:%s\n' "$repository"
+        else
+          printf 'git@github.com:%s.git\n' "$repository"
+        fi
+        ;;
+      *) printf '%s\n' "$repository" ;;
+    esac
+  }
+fi
 
 github_sync_usage() {
   cat << 'EOF'
@@ -26,15 +48,20 @@ Single-repository mode:
 
 GitHub fleet mode (--github / --all):
   Discovers all non-archived repositories from GitHub (owner first, then all
-  organizations via `gh api`), runs `ravn-wt clone --ff-only --no-rename-migrate`
-  with shared flock coordination, parallelizes unique basenames, and serializes
-  basename collisions so owner repos keep flat names.
+  organizations via `gh api`), uses a shared state cache (`pushed_at` +
+  `ravn.githubId` O(1) rename migration + shared multi-user cooldown), and runs
+  `ravn-wt clone --ff-only --no-rename-migrate` only where needed.
 
 Options (fleet mode):
   --github, --all            Sync all non-archived GitHub repositories
   --list                     List discovered repositories and exit
-  --status                   Show local bare/worktree/log/systemd status
+  --status                   Show local bare/worktree/cache/log/systemd status
   --dry-run                  Preview actions without modifying disk
+  --force                    Bypass shared cooldown and pushed_at cache
+  --full-sweep               Force full sweep (refresh all repos & reset sweep timer)
+  --cooldown <minutes>       Shared multi-user cooldown in minutes (default: 10, 0=off)
+  --full-sweep-days <days>   Days between automatic full sweeps (default: 7)
+  --state-file <path>        Override shared JSON state/cache file path
   -j, --jobs <N>             Parallel workers for unique basenames (default: 4)
   --owner <login>            Filter repositories by GitHub owner or org
   --only <glob>              Filter repositories by owner/repo glob pattern
@@ -52,7 +79,7 @@ Environment overrides:
   RAVN_HOME_REPOS_ROOT       Root directory (default: /z-home-repos or ~/z-home-repos)
   RAVN_WT_SYNC_CONFIG        Override config file path
   RAVN_WT_SYNC_STATE_DIR     Override state/log directory
-  RAVN_WT_REPO_LIST_FILE     Read owner/repo or URLs from file (offline/tests)
+  RAVN_WT_REPO_LIST_FILE     Read `spec` or `spec<TAB>id<TAB>pushed_at` lines (offline/tests)
   RAVN_WT_SKIP_SSH_CHECK=1   Skip SSH connectivity preflight check
 
 EOF
@@ -131,6 +158,9 @@ _gs_load_config() {
       SYSTEMD_UNIT) GS_SYSTEMD_UNIT="$val" ;;
       LOCK_FILE) GS_LOCK_FILE="$val" ;;
       LOG_FILE) GS_LOG_FILE="$val" ;;
+      STATE_FILE) GS_STATE_FILE="$val" ;;
+      COOLDOWN_MINUTES) GS_COOLDOWN_MINUTES="$val" ;;
+      FULL_SWEEP_DAYS) GS_FULL_SWEEP_DAYS="$val" ;;
     esac
   done < "$cfg_path"
 }
@@ -143,9 +173,10 @@ _gs_repo_basename() {
   printf '%s\n' "$spec"
 }
 
-_gs_discover_repos() {
-  local -a raw_repos=()
-  local line org
+# Emits TSV lines: spec<TAB>github_id<TAB>pushed_at
+_gs_discover_repo_records() {
+  local -a raw_records=()
+  local line org spec gh_id pushed_at
 
   if [[ -n ${RAVN_WT_REPO_LIST_FILE:-} ]]; then
     if [[ ! -r $RAVN_WT_REPO_LIST_FILE ]]; then
@@ -156,25 +187,32 @@ _gs_discover_repos() {
       line="${line%%#*}"
       line="${line#"${line%%[![:space:]]*}"}"
       line="${line%"${line##*[![:space:]]}"}"
-      [[ -n $line ]] && raw_repos+=("$line")
+      [[ -n $line ]] || continue
+      if [[ $line == *$'\t'* ]]; then
+        raw_records+=("$line")
+      else
+        raw_records+=("${line}"$'\t\t')
+      fi
     done < "$RAVN_WT_REPO_LIST_FILE"
   else
     # 1. Owner repos first so owner wins flat bare/worktree names on collisions
     while IFS= read -r line; do
-      [[ -n $line ]] && raw_repos+=("$line")
+      [[ -n $line ]] && raw_records+=("$line")
     done < <(
       "$GS_GH_BIN" api '/user/repos?per_page=100&affiliation=owner' --paginate \
-        --jq '.[] | select(.archived == false) | .full_name' | LC_ALL=C sort -u
+        --jq '.[] | select(.archived == false) | [.full_name, (.id | tostring), (.pushed_at // "")] | @tsv' \
+        | LC_ALL=C sort -t $'\t' -k1,1 -u
     )
 
     # 2. All user organizations (non-archived)
     while IFS= read -r org; do
       [[ -n $org ]] || continue
       while IFS= read -r line; do
-        [[ -n $line ]] && raw_repos+=("$line")
+        [[ -n $line ]] && raw_records+=("$line")
       done < <(
         "$GS_GH_BIN" api "/orgs/${org}/repos?per_page=100" --paginate \
-          --jq '.[] | select(.archived == false) | .full_name' 2> /dev/null | LC_ALL=C sort -u
+          --jq '.[] | select(.archived == false) | [.full_name, (.id | tostring), (.pushed_at // "")] | @tsv' 2> /dev/null \
+          | LC_ALL=C sort -t $'\t' -k1,1 -u
       )
     done < <(
       "$GS_GH_BIN" api '/user/orgs?per_page=100' --paginate --jq '.[].login' | LC_ALL=C sort -u
@@ -183,26 +221,32 @@ _gs_discover_repos() {
 
   local -A seen=()
   local key owner_part
-  for line in "${raw_repos[@]}"; do
-    key="${line,,}"
+  for line in "${raw_records[@]}"; do
+    IFS=$'\t' read -r spec gh_id pushed_at <<< "$line"
+    [[ -n $spec ]] || continue
+    key="${spec,,}"
     [[ -n ${seen[$key]:-} ]] && continue
     seen["$key"]=1
 
     if [[ -n $GS_OWNER_FILTER ]]; then
-      owner_part="${line%%/*}"
+      owner_part="${spec%%/*}"
       [[ ${owner_part,,} == "${GS_OWNER_FILTER,,}" ]] || continue
     fi
     if [[ -n $GS_ONLY_PATTERN ]]; then
       # shellcheck disable=SC2053
-      [[ $line == $GS_ONLY_PATTERN ]] || continue
+      [[ $spec == $GS_ONLY_PATTERN ]] || continue
     fi
-    printf '%s\n' "$line"
+    printf '%s\t%s\t%s\n' "$spec" "${gh_id:-}" "${pushed_at:-}"
   done
 }
 
 _gs_preflight() {
   if ! command -v git > /dev/null 2>&1; then
     _gs_log ERROR "git not found in PATH."
+    return 1
+  fi
+  if ! command -v jq > /dev/null 2>&1; then
+    _gs_log ERROR "jq not found in PATH."
     return 1
   fi
   if [[ ! -d $RAVN_HOME_REPOS_ROOT ]]; then
@@ -237,11 +281,81 @@ _gs_preflight() {
   return 0
 }
 
+_gs_read_state_meta() {
+  GS_LAST_SYNC_EPOCH=0
+  GS_LAST_FULL_SWEEP_EPOCH=0
+  GS_LAST_USER=""
+  [[ -r $GS_STATE_FILE ]] || return 0
+
+  local meta=""
+  meta="$(jq -r '[(.last_sync_epoch // 0), (.last_full_sweep_epoch // 0), (.last_user // "")] | @tsv' "$GS_STATE_FILE" 2> /dev/null || true)"
+  if [[ -n $meta ]]; then
+    IFS=$'\t' read -r GS_LAST_SYNC_EPOCH GS_LAST_FULL_SWEEP_EPOCH GS_LAST_USER <<< "$meta"
+  fi
+  [[ $GS_LAST_SYNC_EPOCH =~ ^[0-9]+$ ]] || GS_LAST_SYNC_EPOCH=0
+  [[ $GS_LAST_FULL_SWEEP_EPOCH =~ ^[0-9]+$ ]] || GS_LAST_FULL_SWEEP_EPOCH=0
+}
+
+_gs_write_state() {
+  local updates_tsv=$1
+  local new_sync_epoch=$2
+  local new_sweep_epoch=$3
+  local new_user=$4
+  local state_dir tmp_file base_json
+
+  state_dir="$(dirname "$GS_STATE_FILE")"
+  mkdir -p "$state_dir" 2> /dev/null || return 0
+  tmp_file="$(mktemp "${state_dir}/.ravn-wt-sync.state.XXXXXX" 2> /dev/null)" || return 0
+
+  if [[ -r $GS_STATE_FILE ]] && jq -e 'type == "object"' "$GS_STATE_FILE" > /dev/null 2>&1; then
+    base_json="$GS_STATE_FILE"
+  else
+    base_json=""
+  fi
+
+  local updates_json
+  updates_json="$(
+    jq -Rs '
+      split("\n")
+      | map(select(length > 0) | split("\t"))
+      | map({key: .[0], value: {id: (.[1] // ""), pushed_at: (.[2] // "")}})
+      | from_entries
+    ' < "$updates_tsv"
+  )"
+
+  if [[ -n $base_json ]]; then
+    jq --argjson updates "$updates_json" \
+      --argjson sync_ep "$new_sync_epoch" \
+      --argjson sweep_ep "$new_sweep_epoch" \
+      --arg user "$new_user" '
+      .version = 1
+      | .repos = ((.repos // {}) + $updates)
+      | if $sync_ep > 0 then .last_sync_epoch = $sync_ep | .last_user = $user else . end
+      | if $sweep_ep > 0 then .last_full_sweep_epoch = $sweep_ep else . end
+    ' "$base_json" > "$tmp_file"
+  else
+    jq -n --argjson updates "$updates_json" \
+      --argjson sync_ep "$new_sync_epoch" \
+      --argjson sweep_ep "$new_sweep_epoch" \
+      --arg user "$new_user" '{
+        version: 1,
+        last_sync_epoch: $sync_ep,
+        last_full_sweep_epoch: $sweep_ep,
+        last_user: $user,
+        repos: $updates
+      }' > "$tmp_file"
+  fi
+
+  chmod 660 "$tmp_file" 2> /dev/null || true
+  mv -f "$tmp_file" "$GS_STATE_FILE" 2> /dev/null || rm -f "$tmp_file"
+}
+
 _gs_sync_one() {
   local spec=$1
-  local result_file=$2
+  local gh_id=$2
+  local result_file=$3
   local -a cmd=(
-    env RAVN_WT_MACHINE_SUMMARY=1 RAVN_WT_NO_RENAME_MIGRATE=1
+    env RAVN_WT_MACHINE_SUMMARY=1 RAVN_WT_NO_RENAME_MIGRATE=1 RAVN_WT_GITHUB_ID="$gh_id"
     "$GS_CLONE_SCRIPT" --ff-only --no-rename-migrate
     -b "$BARE_HOME" -w "$WORKTREES_HOME"
   )
@@ -295,7 +409,7 @@ _gs_sync_one() {
     ((diverged > 0)) && _gs_log WARN "$spec: $diverged worktree(s) divergido(s) omitido(s) intacto(s)"
   fi
 
-  printf '%d %d %d %d %d %d\n' "$cloned" "$ff" "$uptodate" "$dirty" "$diverged" "$err" > "$result_file"
+  printf '%d %d %d %d %d %d\t%s\n' "$cloned" "$ff" "$uptodate" "$dirty" "$diverged" "$err" "$spec" > "$result_file"
 }
 
 _gs_cmd_list() {
@@ -306,7 +420,10 @@ _gs_cmd_list() {
     ((pre_rc == 2 && GS_STRICT == 0)) && return 0
     return 1
   fi
-  _gs_discover_repos
+  local spec _id _pushed
+  while IFS=$'\t' read -r spec _id _pushed; do
+    [[ -n $spec ]] && printf '%s\n' "$spec"
+  done < <(_gs_discover_repo_records)
 }
 
 _gs_cmd_status() {
@@ -321,6 +438,22 @@ _gs_cmd_status() {
   printf '  Raíz:         %s\n' "$RAVN_HOME_REPOS_ROOT"
   printf '  Bares (.git): %s (%s)\n' "$bare_count" "$BARE_HOME"
   printf '  Worktrees:    %s (%s)\n' "$wt_count" "$WORKTREES_HOME"
+  printf '  Estado caché: %s\n' "$GS_STATE_FILE"
+  if [[ -r $GS_STATE_FILE ]] && command -v jq > /dev/null 2>&1; then
+    _gs_read_state_meta
+    local cached_cnt=0
+    cached_cnt="$(jq -r '(.repos // {}) | length' "$GS_STATE_FILE" 2> /dev/null || echo 0)"
+    if ((GS_LAST_SYNC_EPOCH > 0)); then
+      local now age_min last_ts
+      now="$(date +%s)"
+      age_min=$(((now - GS_LAST_SYNC_EPOCH) / 60))
+      last_ts="$(date -d "@$GS_LAST_SYNC_EPOCH" '+%Y-%m-%d %H:%M:%S' 2> /dev/null || printf '%s' "$GS_LAST_SYNC_EPOCH")"
+      printf '  Último sync:  %s por %s (hace %dm | caché: %s repos | cooldown: %dm)\n' \
+        "$last_ts" "${GS_LAST_USER:-?}" "$age_min" "$cached_cnt" "$GS_COOLDOWN_MINUTES"
+    else
+      printf '  Último sync:  pendiente (caché: %s repos | cooldown: %dm)\n' "$cached_cnt" "$GS_COOLDOWN_MINUTES"
+    fi
+  fi
   printf '  Log:          %s\n' "$GS_LOG_FILE"
   if [[ -f $GS_LOG_FILE ]]; then
     printf '  Última línea: %s\n' "$(tail -n 1 "$GS_LOG_FILE")"
@@ -359,74 +492,218 @@ _gs_cmd_sync() {
     return 0
   fi
 
-  local -a repos=()
-  mapfile -t repos < <(_gs_discover_repos)
-  local total="${#repos[@]}"
+  local now unfiltered=1
+  now="$(date +%s)"
+  [[ -n $GS_OWNER_FILTER || -n $GS_ONLY_PATTERN ]] && unfiltered=0
+
+  _gs_read_state_meta
+
+  # Shared multi-user cooldown check (skipped on --force, --full-sweep, --dry-run, or filtered runs)
+  local cooldown_sec=$((GS_COOLDOWN_MINUTES * 60))
+  if ((GS_FORCE == 0 && GS_FULL_SWEEP == 0 && GS_DRY_RUN == 0 && unfiltered == 1 && cooldown_sec > 0 && GS_LAST_SYNC_EPOCH > 0)); then
+    local age=$((now - GS_LAST_SYNC_EPOCH))
+    if ((age >= 0 && age < cooldown_sec)); then
+      _gs_log INFO "Cooldown compartido activo (último sync hace ${age}s por ${GS_LAST_USER:-?}, límite ${cooldown_sec}s); omitiendo (usa --force para forzar)."
+      return 0
+    fi
+  fi
+
+  # Determine whether this run is a full sweep or incremental pushed_at run
+  local is_full_sweep=0
+  local sweep_interval=$((GS_FULL_SWEEP_DAYS * 86400))
+  if ((GS_FORCE == 1 || GS_FULL_SWEEP == 1)); then
+    is_full_sweep=1
+  elif ((GS_LAST_FULL_SWEEP_EPOCH == 0 || (sweep_interval > 0 && (now - GS_LAST_FULL_SWEEP_EPOCH) >= sweep_interval))); then
+    is_full_sweep=1
+  fi
+
+  # Load cached pushed_at map
+  local -A cached_pushed_at=()
+  if [[ -r $GS_STATE_FILE ]]; then
+    local c_spec c_pushed
+    while IFS=$'\t' read -r c_spec c_pushed; do
+      [[ -n $c_spec ]] && cached_pushed_at["$c_spec"]="$c_pushed"
+    done < <(jq -r '(.repos // {}) | to_entries[] | [.key, (.value.pushed_at // "")] | @tsv' "$GS_STATE_FILE" 2> /dev/null || true)
+  fi
+
+  local -a repo_specs=()
+  local -A repo_id_map=()
+  local -A repo_pushed_map=()
+  local spec gh_id pushed_at
+  while IFS=$'\t' read -r spec gh_id pushed_at; do
+    [[ -n $spec ]] || continue
+    repo_specs+=("$spec")
+    repo_id_map["$spec"]="$gh_id"
+    repo_pushed_map["$spec"]="$pushed_at"
+  done < <(_gs_discover_repo_records)
+
+  local total="${#repo_specs[@]}"
   if ((total == 0)); then
     _gs_log INFO "No se encontraron repositorios para sincronizar."
     return 0
   fi
 
-  _gs_log INFO "Iniciando sincronización de $total repositorio(s) en $RAVN_HOME_REPOS_ROOT (jobs=$GS_JOBS, dry_run=$GS_DRY_RUN)..."
+  # Build O(1) local bare index once (by ravn.githubId and by normalized remote identity)
+  local -A bare_by_id=()
+  local -A bare_by_identity=()
+  if [[ -d $BARE_HOME ]]; then
+    local cand_bare cand_id cand_ident
+    while IFS= read -r cand_bare; do
+      [[ -d $cand_bare ]] || continue
+      cand_bare="$(realpath -m -- "$cand_bare")"
+      cand_id="$(git --git-dir="$cand_bare" config --get ravn.githubId 2> /dev/null || true)"
+      [[ -n $cand_id ]] && bare_by_id["$cand_id"]="$cand_bare"
+      cand_ident="$(bare_remote_identity "$cand_bare" || true)"
+      [[ -n $cand_ident ]] && bare_by_identity["${cand_ident,,}"]="$cand_bare"
+    done < <(find "$BARE_HOME" -maxdepth 2 -type d -name '*.git' 2> /dev/null)
+  fi
 
-  local -A base_counts=()
-  local spec b
-  for spec in "${repos[@]}"; do
-    b="$(_gs_repo_basename "$spec")"
-    base_counts["${b,,}"]=$((${base_counts["${b,,}"]:-0} + 1))
-  done
+  # O(1) rename migration (via ravn.githubId) + githubId stamping + pushed_at cache filtering
+  local -a to_sync=()
+  local -A renamed_specs=()
+  local tot_cached=0 tot_renamed=0
+  local norm_url spec_ident existing_bare old_bare new_bare new_wt scoped_paths repo_name
+  for spec in "${repo_specs[@]}"; do
+    gh_id="${repo_id_map[$spec]:-}"
+    pushed_at="${repo_pushed_map[$spec]:-}"
+    norm_url="$(normalize_repository "$spec")"
+    spec_ident="$(normalize_remote_identity "$norm_url")"
+    spec_ident="${spec_ident,,}"
+    existing_bare="${bare_by_identity[$spec_ident]:-}"
 
-  local -a unique_repos=()
-  local -a colliding_repos=()
-  for spec in "${repos[@]}"; do
-    b="$(_gs_repo_basename "$spec")"
-    if ((base_counts["${b,,}"] > 1)); then
-      colliding_repos+=("$spec")
-    else
-      unique_repos+=("$spec")
+    # Check O(1) rename by numeric GitHub ID when target bare doesn't exist yet
+    if [[ -z $existing_bare && -n $gh_id && -n ${bare_by_id[$gh_id]:-} ]]; then
+      old_bare="${bare_by_id[$gh_id]}"
+      repo_name="$(basename "$norm_url" .git)"
+      new_bare="$(realpath -m -- "$BARE_HOME/$repo_name.git")"
+      new_wt="$(realpath -m -- "$WORKTREES_HOME/$repo_name")"
+      if scoped_paths="$(owner_scoped_paths "$spec" "$new_bare" "$new_wt" "$WORKTREES_HOME" 2> /dev/null)"; then
+        IFS=$'\t' read -r new_bare new_wt <<< "$scoped_paths"
+        new_bare="$(realpath -m -- "$new_bare")"
+        new_wt="$(realpath -m -- "$new_wt")"
+      fi
+
+      if ((GS_DRY_RUN == 1)); then
+        _gs_log INFO "[dry-run] migrar rename por githubId=$gh_id: $old_bare -> $new_bare ($spec)"
+        tot_renamed=$((tot_renamed + 1))
+        renamed_specs["$spec"]=1
+      elif migrate_bare_by_github_id "$old_bare" "$new_bare" "$new_wt" "$WORKTREES_HOME" "$norm_url"; then
+        _gs_log OK "$spec: migrado por githubId=$gh_id ($old_bare -> $new_bare)"
+        bare_by_id["$gh_id"]="$new_bare"
+        bare_by_identity["$spec_ident"]="$new_bare"
+        existing_bare="$new_bare"
+        tot_renamed=$((tot_renamed + 1))
+        renamed_specs["$spec"]=1
+      fi
     fi
+
+    # Stamp ravn.githubId on existing matched bare if missing
+    if [[ -n $existing_bare && -n $gh_id && $GS_DRY_RUN -eq 0 ]]; then
+      if [[ -z ${bare_by_id[$gh_id]:-} ]]; then
+        git --git-dir="$existing_bare" config ravn.githubId "$gh_id" 2> /dev/null || true
+        bare_by_id["$gh_id"]="$existing_bare"
+      fi
+    fi
+
+    # Skip via pushed_at cache when incremental, pushed_at unchanged, bare exists, and not renamed
+    if ((is_full_sweep == 0)) &&
+      [[ -z ${renamed_specs[$spec]:-} ]] &&
+      [[ -n $existing_bare && -n $pushed_at ]] &&
+      [[ ${cached_pushed_at[$spec]:-} == "$pushed_at" ]]; then
+      tot_cached=$((tot_cached + 1))
+      continue
+    fi
+
+    to_sync+=("$spec")
   done
+
+  local sync_count="${#to_sync[@]}"
+  local mode_label="incremental"
+  ((is_full_sweep == 1)) && mode_label="full-sweep"
+  _gs_log INFO "Iniciando sincronización ($mode_label) de $total repositorio(s) ($sync_count a procesar, $tot_cached en caché) en $RAVN_HOME_REPOS_ROOT (jobs=$GS_JOBS, dry_run=$GS_DRY_RUN)..."
 
   local work_dir
   work_dir="$(mktemp -d "${TMPDIR:-/tmp}/ravn-wt-sync.XXXXXX")"
   trap 'rm -rf -- "${work_dir:-}"' RETURN
 
-  local idx=0 active=0
-  for spec in "${unique_repos[@]}"; do
-    idx=$((idx + 1))
-    if ((GS_JOBS > 1)); then
-      _gs_sync_one "$spec" "$work_dir/$idx.res" &
-      active=$((active + 1))
-      if ((active >= GS_JOBS)); then
-        wait -n 2> /dev/null || true
-        active=$((active - 1))
-      fi
-    else
-      _gs_sync_one "$spec" "$work_dir/$idx.res"
-    fi
-  done
-  wait
+  if ((sync_count > 0)); then
+    local -A base_counts=()
+    local b
+    for spec in "${to_sync[@]}"; do
+      b="$(_gs_repo_basename "$spec")"
+      base_counts["${b,,}"]=$((${base_counts["${b,,}"]:-0} + 1))
+    done
 
-  for spec in "${colliding_repos[@]}"; do
-    idx=$((idx + 1))
-    _gs_sync_one "$spec" "$work_dir/$idx.res"
-  done
+    local -a unique_repos=()
+    local -a colliding_repos=()
+    for spec in "${to_sync[@]}"; do
+      b="$(_gs_repo_basename "$spec")"
+      if ((base_counts["${b,,}"] > 1)); then
+        colliding_repos+=("$spec")
+      else
+        unique_repos+=("$spec")
+      fi
+    done
+
+    local idx=0 active=0
+    for spec in "${unique_repos[@]}"; do
+      idx=$((idx + 1))
+      if ((GS_JOBS > 1)); then
+        _gs_sync_one "$spec" "${repo_id_map[$spec]:-}" "$work_dir/$idx.res" &
+        active=$((active + 1))
+        if ((active >= GS_JOBS)); then
+          wait -n 2> /dev/null || true
+          active=$((active - 1))
+        fi
+      else
+        _gs_sync_one "$spec" "${repo_id_map[$spec]:-}" "$work_dir/$idx.res"
+      fi
+    done
+    wait
+
+    for spec in "${colliding_repos[@]}"; do
+      idx=$((idx + 1))
+      _gs_sync_one "$spec" "${repo_id_map[$spec]:-}" "$work_dir/$idx.res"
+    done
+  fi
 
   local tot_cloned=0 tot_ff=0 tot_up=0 tot_dirty=0 tot_div=0 tot_err=0
-  local c f u d v e res_file
+  local c f u d v e res_file res_counts res_spec
+  local -A failed_specs=()
   shopt -s nullglob
   for res_file in "$work_dir"/*.res; do
-    read -r c f u d v e < "$res_file"
+    IFS=$'\t' read -r res_counts res_spec < "$res_file"
+    read -r c f u d v e <<< "$res_counts"
     tot_cloned=$((tot_cloned + c))
     tot_ff=$((tot_ff + f))
     tot_up=$((tot_up + u))
     tot_dirty=$((tot_dirty + d))
     tot_div=$((tot_div + v))
     tot_err=$((tot_err + e))
+    ((e > 0)) && [[ -n $res_spec ]] && failed_specs["$res_spec"]=1
   done
   shopt -u nullglob
 
-  local summary="Repos: $total | Clonados: $tot_cloned | Actualizados (ff): $tot_ff | Al día: $tot_up | Sucios: $tot_dirty | Divergidos: $tot_div | Errores: $tot_err"
+  # Persist shared state atomically (for all non-failed repos) when not dry-run
+  if ((GS_DRY_RUN == 0)); then
+    local updates_tsv="$work_dir/state_updates.tsv"
+    : > "$updates_tsv"
+    for spec in "${repo_specs[@]}"; do
+      [[ -n ${failed_specs[$spec]:-} ]] && continue
+      printf '%s\t%s\t%s\n' "$spec" "${repo_id_map[$spec]:-}" "${repo_pushed_map[$spec]:-}" >> "$updates_tsv"
+    done
+
+    local finish_ep new_sync_ep=0 new_sweep_ep=0 cur_user=""
+    finish_ep="$(date +%s)"
+    cur_user="$(whoami 2> /dev/null || printf '%s' "${USER:-unknown}")"
+    if ((unfiltered == 1 && tot_err == 0)); then
+      new_sync_ep="$finish_ep"
+      ((is_full_sweep == 1)) && new_sweep_ep="$finish_ep"
+    fi
+    _gs_write_state "$updates_tsv" "$new_sync_ep" "$new_sweep_ep" "$cur_user"
+  fi
+
+  local summary="Repos: $total | Clonados: $tot_cloned | Actualizados (ff): $tot_ff | Caché (sin cambios): $tot_cached | Al día: $tot_up | Renombrados: $tot_renamed | Sucios: $tot_dirty | Divergidos: $tot_div | Errores: $tot_err"
   if ((tot_err > 0)); then
     _gs_log WARN "Sincronización finalizada con errores. $summary"
     _gs_notify "⚠️ ravn-wt sync: $tot_err error(es)" "$summary" "critical"
@@ -435,8 +712,8 @@ _gs_cmd_sync() {
   fi
 
   _gs_log OK "Sincronización finalizada. $summary"
-  if ((GS_DRY_RUN == 0 && (tot_cloned > 0 || tot_ff > 0 || tot_dirty > 0 || tot_div > 0))); then
-    if ((GS_FROM_SYSTEMD == 1 || tot_cloned > 0 || tot_ff > 0)); then
+  if ((GS_DRY_RUN == 0 && (tot_cloned > 0 || tot_ff > 0 || tot_renamed > 0 || tot_dirty > 0 || tot_div > 0))); then
+    if ((GS_FROM_SYSTEMD == 1 || tot_cloned > 0 || tot_ff > 0 || tot_renamed > 0)); then
       _gs_notify "📦 ravn-wt sync completado" "$summary" "normal"
     fi
   fi
@@ -449,9 +726,12 @@ github_sync_main() {
   GS_STATE_DIR="${RAVN_WT_SYNC_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ravn-wt}"
   GS_LOG_FILE="$GS_STATE_DIR/sync.log"
   GS_LOCK_FILE="${RAVN_HOME_REPOS_ROOT%/}/.ravn-wt-sync.lock"
+  GS_STATE_FILE="${RAVN_HOME_REPOS_ROOT%/}/.ravn-wt-sync.state.json"
   GS_SYSTEMD_UNIT="rf-repos-sync"
   GS_JOBS="${RAVN_WT_SYNC_JOBS:-4}"
   GS_TIMEOUT="${RAVN_WT_SYNC_TIMEOUT:-300}"
+  GS_COOLDOWN_MINUTES="${RAVN_WT_SYNC_COOLDOWN_MINUTES:-10}"
+  GS_FULL_SWEEP_DAYS="${RAVN_WT_SYNC_FULL_SWEEP_DAYS:-7}"
   GS_OWNER_FILTER=""
   GS_ONLY_PATTERN=""
   GS_DRY_RUN=0
@@ -459,7 +739,12 @@ github_sync_main() {
   GS_STRICT=0
   GS_FROM_SYSTEMD=0
   GS_NO_NOTIFY="${RAVN_WT_NO_NOTIFY:-0}"
+  GS_FORCE=0
+  GS_FULL_SWEEP=0
   GS_ACTION="sync"
+  GS_LAST_SYNC_EPOCH=0
+  GS_LAST_FULL_SWEEP_EPOCH=0
+  GS_LAST_USER=""
 
   local cfg_path="${RAVN_WT_SYNC_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/ravn-wt/sync.conf}"
 
@@ -485,11 +770,28 @@ github_sync_main() {
       --list) GS_ACTION="list" ;;
       --status) GS_ACTION="status" ;;
       --dry-run) GS_DRY_RUN=1 ;;
+      --force) GS_FORCE=1 ;;
+      --full-sweep) GS_FULL_SWEEP=1 ;;
       --no-prune) GS_NO_PRUNE=1 ;;
       --strict) GS_STRICT=1 ;;
       --from-systemd) GS_FROM_SYSTEMD=1 ;;
       --no-notify) GS_NO_NOTIFY=1 ;;
       --config)
+        shift
+        ;;
+      --cooldown)
+        [[ -n ${2-} && ${2} =~ ^[0-9]+$ ]] || die "$1 requires a non-negative integer (minutes)"
+        GS_COOLDOWN_MINUTES="$2"
+        shift
+        ;;
+      --full-sweep-days)
+        [[ -n ${2-} && ${2} =~ ^[0-9]+$ ]] || die "$1 requires a non-negative integer (days)"
+        GS_FULL_SWEEP_DAYS="$2"
+        shift
+        ;;
+      --state-file)
+        [[ -n ${2-} ]] || die "$1 requires a file path"
+        GS_STATE_FILE="$2"
         shift
         ;;
       -j | --jobs)

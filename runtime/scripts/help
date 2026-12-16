@@ -28,7 +28,7 @@ show_help() {
     ravn-wt clone [options] <repo>
     ravn-wt clone --group <path> <repos...>
     ravn-wt sync [--no-prune] [--ff-only] <repo>
-    ravn-wt sync --github [--dry-run] [--list] [--status]
+    ravn-wt sync --github [--dry-run] [--force] [--list] [--status]
 
   LOCATIONS
     Bare objects:  $BARE_HOME/<repo>.git   (default: /z-home-repos/.bare/<repo>.git)

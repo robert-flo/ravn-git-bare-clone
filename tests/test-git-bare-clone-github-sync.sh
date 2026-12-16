@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Real-git coverage: `ravn-wt sync --github` bulk synchronization, config file,
-# --list, --status, --dry-run, --ff-only, dirty/diverged guards, and flock.
+# --list, --status, --dry-run, --ff-only, dirty/diverged guards, pushed_at
+# cache, O(1) ravn.githubId rename migration, shared cooldown, and flock.
 
 set -euo pipefail
 
@@ -47,12 +48,15 @@ create_remote() {
 create_remote alpha
 create_remote beta
 
-printf '%s\n%s\n' "$TEST_ROOT/remotes/alpha.git" "$TEST_ROOT/remotes/beta.git" > "$TEST_ROOT/repos.txt"
+printf '%s\t1001\t2026-12-16T01:00:00Z\n%s\t1002\t2026-12-16T01:00:00Z\n' \
+  "$TEST_ROOT/remotes/alpha.git" "$TEST_ROOT/remotes/beta.git" > "$TEST_ROOT/repos.txt"
 
 cat > "$TEST_ROOT/sync.conf" << 'EOF'
 JOBS=2
 TIMEOUT=120
 NOTIFY=0
+COOLDOWN_MINUTES=10
+FULL_SWEEP_DAYS=7
 SYSTEMD_UNIT=rf-repos-sync
 EOF
 
@@ -65,21 +69,34 @@ run_fleet() {
     "$BIN" sync --github --config "$TEST_ROOT/sync.conf" "$@"
 }
 
-# 1. --list discovers both repos
+# 1. --list discovers both repos (plain spec lines)
 list_out="$(run_fleet --list)"
-grep -Fq "$TEST_ROOT/remotes/alpha.git" <<< "$list_out" || fail "--list missing alpha"
-grep -Fq "$TEST_ROOT/remotes/beta.git" <<< "$list_out" || fail "--list missing beta"
+grep -Fqx "$TEST_ROOT/remotes/alpha.git" <<< "$list_out" || fail "--list missing alpha"
+grep -Fqx "$TEST_ROOT/remotes/beta.git" <<< "$list_out" || fail "--list missing beta"
 
-# 2. Initial bulk sync clones both repos
+# 2. Initial bulk sync clones both repos, writes state JSON, and stamps ravn.githubId
 run_fleet > /dev/null
 [[ -f $ZROOT/repos/alpha/main/file.txt ]] || fail "alpha not cloned"
 [[ -f $ZROOT/repos/beta/main/file.txt ]] || fail "beta not cloned"
+[[ -f $ZROOT/.ravn-wt-sync.state.json ]] || fail "state JSON not created"
+[[ $(git --git-dir="$ZROOT/.bare/alpha.git" config --get ravn.githubId) == "1001" ]] ||
+  fail "alpha missing ravn.githubId=1001"
+[[ $(git --git-dir="$ZROOT/.bare/beta.git" config --get ravn.githubId) == "1002" ]] ||
+  fail "beta missing ravn.githubId=1002"
+
+# 3. Shared cooldown skips immediately without --force
+cd_out="$(run_fleet 2>&1)"
+grep -Fq "Cooldown compartido activo" <<< "$cd_out" || fail "cooldown did not trigger: $cd_out"
+
+# 4. Incremental pushed_at cache hit (with --cooldown 0): skips both repos
+cache_out="$(run_fleet --cooldown 0 2>&1)"
+grep -Fq "Caché (sin cambios): 2" <<< "$cache_out" || fail "pushed_at cache hit failed: $cache_out"
 
 WT_ALPHA="$ZROOT/repos/alpha/main"
 WT_BETA="$ZROOT/repos/beta/main"
 ALPHA_REV1="$(git -C "$WT_ALPHA" rev-parse HEAD)"
 
-# 3. Push updates to alpha and beta; make beta dirty
+# 5. Selective pushed_at invalidation + dirty protection + --dry-run
 printf 'alpha-v2\n' > "$TEST_ROOT/seed-alpha/file.txt"
 git -C "$TEST_ROOT/seed-alpha" commit -q -am "alpha v2"
 git -C "$TEST_ROOT/seed-alpha" push -q origin main
@@ -91,22 +108,50 @@ git -C "$TEST_ROOT/seed-beta" push -q origin main
 BETA_REV1="$(git -C "$WT_BETA" rev-parse HEAD)"
 printf 'dirty\n' > "$WT_BETA/dirty.txt"
 
-# 3a. --dry-run does not modify alpha or beta
+# Bump only alpha pushed_at first; beta stays cached
+printf '%s\t1001\t2026-12-16T02:00:00Z\n%s\t1002\t2026-12-16T01:00:00Z\n' \
+  "$TEST_ROOT/remotes/alpha.git" "$TEST_ROOT/remotes/beta.git" > "$TEST_ROOT/repos.txt"
+
+# 5a. --dry-run does not modify alpha
 run_fleet --dry-run > /dev/null
 [[ $(git -C "$WT_ALPHA" rev-parse HEAD) == "$ALPHA_REV1" ]] || fail "--dry-run modified alpha"
 
-# 3b. Real sync fast-forwards alpha and preserves dirty beta
-run_fleet > /dev/null
+# 5b. Incremental run fast-forwards alpha and keeps beta in cache
+inc_out="$(run_fleet --cooldown 0 2>&1)"
 [[ $(git -C "$WT_ALPHA" rev-parse HEAD) == "$ALPHA_REV2" ]] || fail "alpha was not fast-forwarded"
+grep -Fq "Caché (sin cambios): 1" <<< "$inc_out" || fail "beta should have stayed cached: $inc_out"
+
+# 5c. --force bypasses cache & cooldown, leaves dirty beta intact
+force_out="$(run_fleet --force 2>&1)"
 [[ $(git -C "$WT_BETA" rev-parse HEAD) == "$BETA_REV1" ]] || fail "dirty beta was modified"
 [[ -f $WT_BETA/dirty.txt ]] || fail "dirty file in beta was lost"
+grep -Fq "Sucios: 1" <<< "$force_out" || fail "dirty count missing on --force: $force_out"
 
-# 4. --status reports accurate counts
+# 6. O(1) rename migration via ravn.githubId (no gh API calls)
+mv "$TEST_ROOT/remotes/alpha.git" "$TEST_ROOT/remotes/alpha-renamed.git"
+git -C "$TEST_ROOT/seed-alpha" remote set-url origin "$TEST_ROOT/remotes/alpha-renamed.git"
+printf 'alpha-v3\n' > "$TEST_ROOT/seed-alpha/file.txt"
+git -C "$TEST_ROOT/seed-alpha" commit -q -am "alpha v3 after rename"
+git -C "$TEST_ROOT/seed-alpha" push -q origin main
+ALPHA_REV3="$(git -C "$TEST_ROOT/seed-alpha" rev-parse HEAD)"
+
+printf '%s\t1001\t2026-12-16T03:00:00Z\n%s\t1002\t2026-12-16T01:00:00Z\n' \
+  "$TEST_ROOT/remotes/alpha-renamed.git" "$TEST_ROOT/remotes/beta.git" > "$TEST_ROOT/repos.txt"
+
+ren_out="$(run_fleet --cooldown 0 2>&1)"
+grep -Fq "Renombrados: 1" <<< "$ren_out" || fail "O(1) rename count missing: $ren_out"
+[[ ! -e $ZROOT/.bare/alpha.git && -d $ZROOT/.bare/alpha-renamed.git ]] || fail "bare was not migrated on rename"
+[[ ! -e $ZROOT/repos/alpha && -d $ZROOT/repos/alpha-renamed/main ]] || fail "worktrees were not migrated on rename"
+[[ $(git -C "$ZROOT/repos/alpha-renamed/main" rev-parse HEAD) == "$ALPHA_REV3" ]] || fail "renamed repo did not fast-forward to v3"
+[[ $(git --git-dir="$ZROOT/.bare/alpha-renamed.git" config --get ravn.githubId) == "1001" ]] || fail "ravn.githubId lost after rename"
+
+# 7. --status reports accurate counts and cache metadata
 status_out="$(run_fleet --status)"
 grep -Fq "Bares (.git): 2" <<< "$status_out" || fail "--status bare count mismatch: $status_out"
 grep -Fq "Worktrees:    2" <<< "$status_out" || fail "--status worktree count mismatch: $status_out"
+grep -Fq "Último sync:" <<< "$status_out" || fail "--status missing last sync info: $status_out"
 
-# 5. Concurrent flock exits cleanly without racing
+# 8. Concurrent flock exits cleanly without racing
 LOCK="$ZROOT/.ravn-wt-sync.lock"
 lock_out="$(
   flock "$LOCK" env \
@@ -115,8 +160,8 @@ lock_out="$(
     WORKTREES_HOME="$ZROOT/repos" \
     RAVN_WT_SYNC_STATE_DIR="$STATE_DIR" \
     RAVN_WT_REPO_LIST_FILE="$TEST_ROOT/repos.txt" \
-    "$BIN" sync --github --config "$TEST_ROOT/sync.conf" 2>&1
+    "$BIN" sync --github --config "$TEST_ROOT/sync.conf" --force 2>&1
 )"
 grep -Fq "ya está en curso" <<< "$lock_out" || fail "flock guard did not trigger: $lock_out"
 
-printf 'ravn-git-bare-clone --github sync: passed\n'
+printf 'ravn-git-bare-clone --github sync (cache + githubId rename + cooldown): passed\n'

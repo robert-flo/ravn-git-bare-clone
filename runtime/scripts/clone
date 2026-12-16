@@ -517,6 +517,9 @@ clone_repository() {
   if [[ -g $BARE_HOME ]]; then
     git --git-dir="$bare_dir" config core.sharedRepository group 2> /dev/null || true
   fi
+  if [[ -n ${RAVN_WT_GITHUB_ID:-} ]]; then
+    git --git-dir="$bare_dir" config ravn.githubId "$RAVN_WT_GITHUB_ID" 2> /dev/null || true
+  fi
 
   if ((bare_existed == 1 && ff_only == 1)); then
     print_section "${ICON_ARROW} [${total_steps}/${total_steps}] Fast-forwarding clean worktrees"

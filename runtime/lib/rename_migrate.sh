@@ -536,3 +536,76 @@ maybe_migrate_renamed_repository() {
     print_success "Rewrote gitdir pointers for ${GRAY}$worktrees_dir${NC}"
   fi
 }
+
+# Migrate a local bare + worktrees after an O(1) match on GitHub numeric repo ID
+# (`ravn.githubId`), without making any extra GitHub API calls.
+# Returns 0 if migrated, 1 if skipped due to collision or invalid paths.
+migrate_bare_by_github_id() {
+  local old_bare=$1
+  local new_bare=$2
+  local new_worktrees_dir=$3
+  local worktrees_base=$4
+  local new_repo_url=$5
+  local -a old_wts=()
+  local old_wt=""
+  local same=0
+  local admin=""
+
+  old_bare="$(realpath -m -- "$old_bare")"
+  new_bare="$(realpath -m -- "$new_bare")"
+  new_worktrees_dir="$(realpath -m -- "$new_worktrees_dir")"
+
+  [[ -d $old_bare ]] || return 1
+  [[ $old_bare == "$new_bare" ]] && return 1
+  if [[ -e $new_bare ]]; then
+    print_warn "O(1) rename skipped: destination bare already exists (${GRAY}$new_bare${NC})"
+    return 1
+  fi
+
+  mapfile -t old_wts < <(
+    {
+      find_worktrees_pointing_at_bare "$old_bare" "$new_worktrees_dir" "$worktrees_base"
+      find_worktrees_named_like_bare "$old_bare" "$new_worktrees_dir" "$worktrees_base"
+    } | awk 'NF' | sort -u
+  )
+
+  if [[ -e $new_worktrees_dir ]]; then
+    same=0
+    for old_wt in "${old_wts[@]}"; do
+      [[ $old_wt == "$new_worktrees_dir" ]] && same=1
+    done
+    if ((same == 0)); then
+      print_warn "O(1) rename skipped: destination worktrees path already exists (${GRAY}$new_worktrees_dir${NC})"
+      return 1
+    fi
+  fi
+
+  mkdir -p "$(dirname "$new_bare")" "$(dirname "$new_worktrees_dir")"
+  mv -- "$old_bare" "$new_bare"
+
+  for old_wt in "${old_wts[@]}"; do
+    if [[ $old_wt != "$new_worktrees_dir" && -e $old_wt ]]; then
+      if [[ -e $new_worktrees_dir ]]; then
+        print_warn "O(1) rename skipped moving worktree $old_wt: destination occupied"
+        continue
+      fi
+      mv -- "$old_wt" "$new_worktrees_dir"
+      shopt -s nullglob
+      for admin in "$new_bare"/worktrees/*/gitdir; do
+        [[ -f $admin ]] || continue
+        if grep -Fq "$old_wt" "$admin" 2> /dev/null; then
+          sed -i "s|$old_wt|$new_worktrees_dir|g" "$admin"
+        fi
+      done
+      shopt -u nullglob
+    fi
+  done
+
+  if [[ -d $new_worktrees_dir ]]; then
+    rewrite_gitdirs_after_bare_mv "$old_bare" "$new_bare" "$new_worktrees_dir"
+  fi
+  if [[ -n $new_repo_url ]]; then
+    git --git-dir="$new_bare" remote set-url origin "$new_repo_url" 2> /dev/null || true
+  fi
+  return 0
+}
