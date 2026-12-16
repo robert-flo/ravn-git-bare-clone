@@ -219,4 +219,79 @@ grep -Eiq 'multiple local bares|ambiguous|Remediation' "$CASE5/err" "$CASE5/out"
 [[ -d $BARE_HOME/old-a.git && -d $BARE_HOME/old-b.git ]] || fail "case5: candidates should remain"
 [[ ! -e $BARE_HOME/new-repo.git ]] || fail "case5: must not migrate when ambiguous"
 
+# ── Case 6: distinct live same-owner repos do not block cloning a new repo ─────
+CASE6="$TEST_ROOT/case6"
+mkdir -p "$CASE6/home" "$CASE6/bin" "$CASE6/bare" "$CASE6/work" "$CASE6/remotes"
+cat > "$CASE6/bin/gh" << 'EOF_GH'
+#!/usr/bin/env bash
+if [[ $1 == api && $2 == repos/acme/repo-a ]]; then
+  printf '%s\n' '{"full_name":"acme/repo-a"}'
+  exit 0
+fi
+if [[ $1 == api && $2 == repos/acme/repo-b ]]; then
+  printf '%s\n' '{"full_name":"acme/repo-b"}'
+  exit 0
+fi
+if [[ $1 == api && $2 == repos/acme/repo-c ]]; then
+  printf '%s\n' '{"full_name":"acme/repo-c"}'
+  exit 0
+fi
+exit 1
+EOF_GH
+chmod +x "$CASE6/bin/gh"
+seed_origin "$CASE6/remotes/repo-a.git" "$CASE6/seed-a"
+seed_origin "$CASE6/remotes/repo-b.git" "$CASE6/seed-b"
+seed_origin "$CASE6/remotes/repo-c.git" "$CASE6/seed-c"
+export BARE_HOME="$CASE6/bare" WORKTREES_HOME="$CASE6/work" HOME="$CASE6/home"
+export PATH="$CASE6/bin:/usr/bin:/bin"
+
+GIT_CONFIG_COUNT=1 \
+GIT_CONFIG_KEY_0="url.$CASE6/remotes/.insteadOf" \
+GIT_CONFIG_VALUE_0="git@github.com:acme/" \
+  "$BIN" clone "acme/repo-a" > "$CASE6/a.out" 2> "$CASE6/a.err" ||
+  fail "case6: repo-a clone failed: $(tr '\n' ' ' < "$CASE6/a.err")"
+GIT_CONFIG_COUNT=1 \
+GIT_CONFIG_KEY_0="url.$CASE6/remotes/.insteadOf" \
+GIT_CONFIG_VALUE_0="git@github.com:acme/" \
+  "$BIN" clone "acme/repo-b" > "$CASE6/b.out" 2> "$CASE6/b.err" ||
+  fail "case6: repo-b clone failed with existing same-owner repo-a: $(tr '\n' ' ' < "$CASE6/b.err")"
+GIT_CONFIG_COUNT=1 \
+GIT_CONFIG_KEY_0="url.$CASE6/remotes/.insteadOf" \
+GIT_CONFIG_VALUE_0="git@github.com:acme/" \
+  "$BIN" clone "acme/repo-c" > "$CASE6/c.out" 2> "$CASE6/c.err" ||
+  fail "case6: repo-c clone failed with 2 existing same-owner repos: $(tr '\n' ' ' < "$CASE6/c.err")"
+[[ -d $BARE_HOME/repo-a.git && -d $BARE_HOME/repo-b.git && -d $BARE_HOME/repo-c.git ]] ||
+  fail "case6: all three same-owner bares must coexist"
+
+# ── Case 7: --no-rename-migrate skips discovery (0 gh calls) ──────────────────
+CASE7="$TEST_ROOT/case7"
+mkdir -p "$CASE7/home" "$CASE7/bin" "$CASE7/bare" "$CASE7/work" "$CASE7/remotes"
+cat > "$CASE7/bin/gh" << 'EOF_GH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${GH_LOG:?}"
+exit 1
+EOF_GH
+chmod +x "$CASE7/bin/gh"
+seed_origin "$CASE7/remotes/repo-a.git" "$CASE7/seed-a"
+seed_origin "$CASE7/remotes/repo-b.git" "$CASE7/seed-b"
+export BARE_HOME="$CASE7/bare" WORKTREES_HOME="$CASE7/work" HOME="$CASE7/home"
+export PATH="$CASE7/bin:/usr/bin:/bin"
+: > "$CASE7/gh.log"
+
+GH_LOG="$CASE7/gh.log" \
+GIT_CONFIG_COUNT=1 \
+GIT_CONFIG_KEY_0="url.$CASE7/remotes/.insteadOf" \
+GIT_CONFIG_VALUE_0="git@github.com:acme/" \
+  "$BIN" clone --no-rename-migrate "acme/repo-a" > "$CASE7/a.out" 2> "$CASE7/a.err" ||
+  fail "case7: repo-a clone failed"
+GH_LOG="$CASE7/gh.log" \
+GIT_CONFIG_COUNT=1 \
+GIT_CONFIG_KEY_0="url.$CASE7/remotes/.insteadOf" \
+GIT_CONFIG_VALUE_0="git@github.com:acme/" \
+  "$BIN" clone --no-rename-migrate "acme/repo-b" > "$CASE7/b.out" 2> "$CASE7/b.err" ||
+  fail "case7: --no-rename-migrate should clone second same-owner repo even with broken gh: $(tr '\n' ' ' < "$CASE7/b.err")"
+[[ ! -s $CASE7/gh.log ]] || fail "case7: --no-rename-migrate must not call gh (called: $(cat "$CASE7/gh.log"))"
+[[ -d $BARE_HOME/repo-a.git && -d $BARE_HOME/repo-b.git ]] ||
+  fail "case7: both bares must exist"
+
 printf 'ravn-git-bare-clone rename migrate: passed\n'

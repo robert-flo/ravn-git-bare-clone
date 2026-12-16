@@ -233,27 +233,37 @@ gh_available() {
   command_exists gh
 }
 
-# Confirm old_name → new_name for owner via gh. Exit 0 only when gh affirms the rename.
-# Accepts real `gh api` JSON (`.full_name` / `.name`) and test stubs that print
-# `RENAMED_TO owner/new` or include `"previous_name":"old"`.
-gh_confirm_repo_rename() {
+# Classify old_name → new_name for owner via gh:
+#   confirmed : GitHub confirms old_name was renamed to new_name
+#   distinct  : GitHub confirms old_name still exists at owner/old_name (separate repo)
+#   unknown   : gh unavailable, API error, or 404 (cannot prove distinct)
+gh_classify_repo_rename() {
   local owner=$1
   local old_name=$2
   local new_name=$3
   local out=""
   local full=""
 
-  gh_available || return 1
+  if ! gh_available; then
+    printf 'unknown\n'
+    return 0
+  fi
 
   out="$(gh api "repos/${owner}/${old_name}" 2> /dev/null || true)"
   if [[ -n $out ]]; then
     full="$(printf '%s' "$out" | jq -r '.full_name // .name // empty' 2> /dev/null || true)"
     full="${full,,}"
     if [[ $full == "${owner,,}/${new_name,,}" || $full == "${new_name,,}" ]]; then
+      printf 'confirmed\n'
       return 0
     fi
     # Some stubs print: RENAMED_TO owner/new_name
     if printf '%s\n' "$out" | grep -Eiq "^RENAMED_TO[[:space:]]+${owner}/${new_name}$"; then
+      printf 'confirmed\n'
+      return 0
+    fi
+    if [[ $full == "${owner,,}/${old_name,,}" || $full == "${old_name,,}" ]]; then
+      printf 'distinct\n'
       return 0
     fi
   fi
@@ -263,11 +273,19 @@ gh_confirm_repo_rename() {
   if [[ -n $out ]]; then
     if printf '%s\n' "$out" | grep -Eiq "\"(name|full_name)\"[[:space:]]*:[[:space:]]*\"(${new_name}|${owner}/${new_name})\""; then
       if printf '%s\n' "$out" | grep -Eiq "RENAMED_FROM[[:space:]]+${owner}/${old_name}|\"previous_name\"[[:space:]]*:[[:space:]]*\"${old_name}\""; then
+        printf 'confirmed\n'
         return 0
       fi
     fi
   fi
-  return 1
+  printf 'unknown\n'
+}
+
+# Confirm old_name → new_name for owner via gh. Exit 0 only when gh affirms the rename.
+# Accepts real `gh api` JSON (`.full_name` / `.name`) and test stubs that print
+# `RENAMED_TO owner/new` or include `"previous_name":"old"`.
+gh_confirm_repo_rename() {
+  [[ $(gh_classify_repo_rename "$1" "$2" "$3") == "confirmed" ]]
 }
 
 rewrite_file_gitdir_prefix() {
@@ -392,6 +410,12 @@ maybe_migrate_renamed_repository() {
   local scoped=${5:-0}
   local wanted=""
   local -a candidates=()
+  local -a same_owner_bares=()
+  local -a confirmed_candidates=()
+  local -a unknown_candidates=()
+  local cand=""
+  local cand_name=""
+  local cls=""
   local old_bare=""
   local old_wt=""
   local -a old_wts=()
@@ -401,6 +425,10 @@ maybe_migrate_renamed_repository() {
   local identity_line=""
   local same=0
   local is_github=0
+
+  if [[ ${RAVN_WT_NO_RENAME_MIGRATE:-0} == "1" ]]; then
+    return 0
+  fi
 
   wanted="$(normalize_remote_identity "$(normalize_repository "$repository")")"
   new_name="$(basename "$bare_dir" .git)"
@@ -425,9 +453,27 @@ maybe_migrate_renamed_repository() {
   # Discovery: remotes still on the old name, or gh basename old→new.
   # Skipped for owner-scoped paths: the flat name belongs to another owner, so
   # its bares are not rename candidates for this repository.
+  # Ignore same-owner bares that GitHub confirms still exist under their own name
+  # (distinct repositories, not renames).
   if ((${#candidates[@]} == 0 && is_github == 1 && scoped == 0)); then
-    mapfile -t candidates < <(find_bares_same_owner_different_name "$owner" "$new_name" "$bare_dir")
-    if ((${#candidates[@]} == 0)); then
+    mapfile -t same_owner_bares < <(find_bares_same_owner_different_name "$owner" "$new_name" "$bare_dir")
+    if ((${#same_owner_bares[@]} > 0)); then
+      for cand in "${same_owner_bares[@]}"; do
+        cand_name="$(basename "$cand" .git)"
+        cls="$(gh_classify_repo_rename "$owner" "$cand_name" "$new_name")"
+        case "$cls" in
+          confirmed) confirmed_candidates+=("$cand") ;;
+          distinct) ;;
+          *) unknown_candidates+=("$cand") ;;
+        esac
+      done
+      if ((${#confirmed_candidates[@]} > 0)); then
+        candidates=("${confirmed_candidates[@]}")
+      elif ((${#unknown_candidates[@]} > 0)); then
+        candidates=("${unknown_candidates[@]}")
+      fi
+    fi
+    if ((${#candidates[@]} == 0 && ${#same_owner_bares[@]} == 0)); then
       mapfile -t candidates < <(find_bares_via_gh_basename "$owner" "$new_name" "$bare_dir")
     fi
   fi
