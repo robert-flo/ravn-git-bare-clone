@@ -35,6 +35,7 @@ worktrees_base=""
 declare -a args=()
 declare -i batch_mode=0
 declare -i no_prune=0
+declare -i no_rename_migrate=0
 declare -a batch_worktrees=()
 declare -a batch_repositories=()
 
@@ -62,6 +63,7 @@ usage() {
   echo -e "  ${CYAN}-b, --bare-dir${NC}             Override bare repositories base directory"
   echo -e "  ${CYAN}-w, --worktrees-dir${NC}        Override worktrees base directory"
   echo -e "  ${CYAN}--no-prune${NC}                 Skip pruning orphan worktrees and branches on sync"
+  echo -e "  ${CYAN}--no-rename-migrate${NC}        Skip remote rename discovery/migration before clone"
   echo -e "  ${CYAN}--group <path> <repos...>${NC}  Clone one or more repositories into a worktrees group"
   echo ""
   echo -e "${WHITE}Pruning behavior:${NC} on existing repos, local branches whose origin/* upstream"
@@ -91,6 +93,7 @@ parse_params() {
   worktrees_base="$WORKTREES_HOME"
   batch_mode=0
   no_prune=0
+  no_rename_migrate=0
   batch_worktrees=()
   batch_repositories=()
 
@@ -100,6 +103,7 @@ parse_params() {
       -v | --verbose) set -x ;;
       --no-color) : ;;
       --no-prune) no_prune=1 ;;
+      --no-rename-migrate) no_rename_migrate=1 ;;
       -b | --bare-dir)
         [[ -n ${2-} && ${2} != -* ]] || die "$1 requires a bare dir path"
         BARE_HOME="${2-}"
@@ -384,7 +388,9 @@ clone_repository() {
     scoped=1
     print_info "Reutilizo el bare anidado por dueño: ${GRAY}$bare_dir${NC}"
   fi
-  maybe_migrate_renamed_repository "$repository" "$bare_dir" "$worktrees_dir" "$worktrees_base" "$scoped"
+  if ((no_rename_migrate == 0)); then
+    maybe_migrate_renamed_repository "$repository" "$bare_dir" "$worktrees_dir" "$worktrees_base" "$scoped"
+  fi
 
   if [[ ! -d $bare_dir && -e $worktrees_dir ]]; then
     print_warn "YA EXISTE worktrees sin bare: $worktrees_dir (omitido)"
