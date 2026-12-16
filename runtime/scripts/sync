@@ -1,7 +1,38 @@
 #!/usr/bin/env bash
-# Sync remote branches and worktrees for an existing bare repository.
+# Sync remote branches and worktrees for an existing bare repository,
+# or synchronize all non-archived GitHub repositories via --github / --all.
 
 set -Eeuo pipefail
 
 scrDir="$(dirname "$(realpath "$0")")"
+RUNTIME_DIR="${RUNTIME_DIR:-$(cd "$scrDir/.." && pwd)}"
+
+is_fleet_mode=0
+if (($# == 0)); then
+  is_fleet_mode=1
+else
+  for arg in "$@"; do
+    case "$arg" in
+      --github | --all | --list | --status | --config | -h | --help)
+        is_fleet_mode=1
+        break
+        ;;
+    esac
+  done
+fi
+
+if ((is_fleet_mode == 1)); then
+  # shellcheck disable=SC1091
+  source "$RUNTIME_DIR/helper/set_variable.sh"
+  # shellcheck disable=SC1091
+  source "$RUNTIME_DIR/lib/presentation.sh"
+  # shellcheck disable=SC1091
+  source "$RUNTIME_DIR/lib/github_sync.sh"
+  if (($# == 0)); then
+    github_sync_usage
+  fi
+  github_sync_main "$@"
+  exit $?
+fi
+
 exec "$scrDir/clone" "$@"

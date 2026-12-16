@@ -60,6 +60,8 @@ bash -c '
 ' _ "$ROOT_DIR" > "$TEST_ROOT/bash-sync-opts"
 require_output "$TEST_ROOT/bash-sync-opts" '--group'
 require_output "$TEST_ROOT/bash-sync-opts" '--no-prune'
+require_output "$TEST_ROOT/bash-sync-opts" '--ff-only'
+require_output "$TEST_ROOT/bash-sync-opts" '--github'
 
 # Verify --help documents --no-prune, safety guards, and -D squash-merge rationale
 "$ROOT_DIR/ravn-wt" clone --help > "$TEST_ROOT/clone-help.out"
@@ -70,6 +72,8 @@ grep -Fq -- 'current-dir' "$TEST_ROOT/clone-help.out" || fail 'clone --help miss
 grep -Fq -- 'branch -D' "$TEST_ROOT/clone-help.out" || fail 'clone --help missing branch -D rationale'
 "$ROOT_DIR/ravn-wt" sync --help > "$TEST_ROOT/sync-help.out"
 grep -Fq -- '--no-prune' "$TEST_ROOT/sync-help.out" || fail 'sync --help missing --no-prune'
+grep -Fq -- '--github' "$TEST_ROOT/sync-help.out" || fail 'sync --help missing --github'
+grep -Fq -- '--ff-only' "$TEST_ROOT/sync-help.out" || fail 'sync --help missing --ff-only'
 
 bash -c '
   set -Eeuo pipefail
