@@ -125,6 +125,46 @@ _gs_notify() {
   notify-send -u "$urgency" -a "ravn-wt" "$title" "$body" 2> /dev/null || true
 }
 
+_gs_display_spec() {
+  local spec=$1
+  case "$spec" in
+    /* | ./* | ../* | file://*)
+      basename "$spec" .git
+      ;;
+    *)
+      printf '%s\n' "${spec%.git}"
+      ;;
+  esac
+}
+
+_gs_format_spec_list() {
+  local max_items=$1
+  shift
+  local -a items=()
+  local raw
+  while IFS= read -r raw; do
+    [[ -n $raw ]] && items+=("$raw")
+  done < <(
+    for raw in "$@"; do
+      _gs_display_spec "$raw"
+    done | LC_ALL=C sort -u
+  )
+  local count="${#items[@]}"
+  ((count == 0)) && return 0
+  local out="" shown=0 i
+  for ((i = 0; i < count && i < max_items; i++)); do
+    if ((shown > 0)); then
+      out+=", "
+    fi
+    out+="${items[$i]}"
+    shown=$((shown + 1))
+  done
+  if ((count > max_items)); then
+    out+=" (+$((count - max_items)) más)"
+  fi
+  printf '%s\n' "$out"
+}
+
 _gs_load_config() {
   local cfg_path=$1
   [[ -r $cfg_path ]] || return 0
@@ -153,7 +193,9 @@ _gs_load_config() {
       ONLY) GS_ONLY_PATTERN="$val" ;;
       NO_PRUNE) GS_NO_PRUNE="$val" ;;
       NOTIFY)
-        [[ $val == "0" || $val == "false" ]] && GS_NO_NOTIFY=1 || GS_NO_NOTIFY=0
+        if [[ -z ${RAVN_WT_NO_NOTIFY:-} ]]; then
+          [[ $val == "0" || $val == "false" ]] && GS_NO_NOTIFY=1 || GS_NO_NOTIFY=0
+        fi
         ;;
       SYSTEMD_UNIT) GS_SYSTEMD_UNIT="$val" ;;
       LOCK_FILE) GS_LOCK_FILE="$val" ;;
@@ -670,6 +712,7 @@ _gs_cmd_sync() {
   local tot_cloned=0 tot_ff=0 tot_up=0 tot_dirty=0 tot_div=0 tot_err=0
   local c f u d v e res_file res_counts res_spec
   local -A failed_specs=()
+  local -a cloned_specs=() ff_specs=() dirty_specs=() div_specs=() err_specs=()
   shopt -s nullglob
   for res_file in "$work_dir"/*.res; do
     IFS=$'\t' read -r res_counts res_spec < "$res_file"
@@ -680,7 +723,16 @@ _gs_cmd_sync() {
     tot_dirty=$((tot_dirty + d))
     tot_div=$((tot_div + v))
     tot_err=$((tot_err + e))
-    ((e > 0)) && [[ -n $res_spec ]] && failed_specs["$res_spec"]=1
+    if [[ -n $res_spec ]]; then
+      ((c > 0)) && cloned_specs+=("$res_spec")
+      ((f > 0)) && ff_specs+=("$res_spec")
+      ((d > 0)) && dirty_specs+=("$res_spec")
+      ((v > 0)) && div_specs+=("$res_spec")
+      if ((e > 0)); then
+        err_specs+=("$res_spec")
+        failed_specs["$res_spec"]=1
+      fi
+    fi
   done
   shopt -u nullglob
 
@@ -704,9 +756,37 @@ _gs_cmd_sync() {
   fi
 
   local summary="Repos: $total | Clonados: $tot_cloned | Actualizados (ff): $tot_ff | Caché (sin cambios): $tot_cached | Al día: $tot_up | Renombrados: $tot_renamed | Sucios: $tot_dirty | Divergidos: $tot_div | Errores: $tot_err"
+  local notify_body="$summary"
+  local details="" detail_line=""
+  if ((${#cloned_specs[@]} > 0)); then
+    detail_line="$(_gs_format_spec_list 5 "${cloned_specs[@]}")"
+    details+=$'\n'"Clonados: $detail_line"
+  fi
+  if ((${#ff_specs[@]} > 0)); then
+    detail_line="$(_gs_format_spec_list 5 "${ff_specs[@]}")"
+    details+=$'\n'"Actualizados (ff): $detail_line"
+  fi
+  if ((${#renamed_specs[@]} > 0)); then
+    detail_line="$(_gs_format_spec_list 5 "${!renamed_specs[@]}")"
+    details+=$'\n'"Renombrados: $detail_line"
+  fi
+  if ((${#dirty_specs[@]} > 0)); then
+    detail_line="$(_gs_format_spec_list 5 "${dirty_specs[@]}")"
+    details+=$'\n'"Sucios: $detail_line"
+  fi
+  if ((${#div_specs[@]} > 0)); then
+    detail_line="$(_gs_format_spec_list 5 "${div_specs[@]}")"
+    details+=$'\n'"Divergidos: $detail_line"
+  fi
+  if ((${#err_specs[@]} > 0)); then
+    detail_line="$(_gs_format_spec_list 5 "${err_specs[@]}")"
+    details+=$'\n'"Errores: $detail_line"
+  fi
+  [[ -n $details ]] && notify_body+="$details"
+
   if ((tot_err > 0)); then
     _gs_log WARN "Sincronización finalizada con errores. $summary"
-    _gs_notify "⚠️ ravn-wt sync: $tot_err error(es)" "$summary" "critical"
+    _gs_notify "⚠️ ravn-wt sync: $tot_err error(es)" "$notify_body" "critical"
     ((GS_STRICT == 1)) && return 1
     return 0
   fi
@@ -714,7 +794,7 @@ _gs_cmd_sync() {
   _gs_log OK "Sincronización finalizada. $summary"
   if ((GS_DRY_RUN == 0 && (tot_cloned > 0 || tot_ff > 0 || tot_renamed > 0 || tot_dirty > 0 || tot_div > 0))); then
     if ((GS_FROM_SYSTEMD == 1 || tot_cloned > 0 || tot_ff > 0 || tot_renamed > 0)); then
-      _gs_notify "📦 ravn-wt sync completado" "$summary" "normal"
+      _gs_notify "📦 ravn-wt sync completado" "$notify_body" "normal"
     fi
   fi
   return 0

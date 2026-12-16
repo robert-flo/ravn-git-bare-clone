@@ -164,4 +164,79 @@ lock_out="$(
 )"
 grep -Fq "ya está en curso" <<< "$lock_out" || fail "flock guard did not trigger: $lock_out"
 
-printf 'ravn-git-bare-clone --github sync (cache + githubId rename + cooldown): passed\n'
+# 9. Desktop notification lists affected repo names and respects RAVN_WT_NO_NOTIFY=1 over NOTIFY=1
+mkdir -p "$TEST_ROOT/fake-bin" "$TEST_ROOT/z-notify" "$TEST_ROOT/state-notify"
+cat > "$TEST_ROOT/fake-bin/notify-send" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "${FAKE_NOTIFY_LOG:?}"
+EOF
+chmod +x "$TEST_ROOT/fake-bin/notify-send"
+
+cat > "$TEST_ROOT/sync-notify.conf" << 'EOF'
+JOBS=2
+TIMEOUT=120
+NOTIFY=1
+COOLDOWN_MINUTES=0
+FULL_SWEEP_DAYS=7
+SYSTEMD_UNIT=rf-repos-sync
+EOF
+
+create_remote gamma
+printf '%s\t2001\t2026-12-16T01:00:00Z\n' "$TEST_ROOT/remotes/gamma.git" > "$TEST_ROOT/repos-notify.txt"
+
+# 9a. RAVN_WT_NO_NOTIFY=1 wins over NOTIFY=1 in sync.conf
+rm -f "$TEST_ROOT/notify.log"
+PATH="$TEST_ROOT/fake-bin:$PATH" \
+  FAKE_NOTIFY_LOG="$TEST_ROOT/notify.log" \
+  RAVN_WT_NO_NOTIFY=1 \
+  RAVN_HOME_REPOS_ROOT="$TEST_ROOT/z-notify" \
+  BARE_HOME="$TEST_ROOT/z-notify/.bare" \
+  WORKTREES_HOME="$TEST_ROOT/z-notify/repos" \
+  RAVN_WT_SYNC_STATE_DIR="$TEST_ROOT/state-notify" \
+  RAVN_WT_REPO_LIST_FILE="$TEST_ROOT/repos-notify.txt" \
+  "$BIN" sync --github --config "$TEST_ROOT/sync-notify.conf" > /dev/null
+[[ ! -e $TEST_ROOT/notify.log ]] || fail "RAVN_WT_NO_NOTIFY=1 was overridden by sync.conf NOTIFY=1"
+
+# 9b. With notifications enabled, cloned repo name appears in notification body
+rm -rf "$TEST_ROOT/z-notify" "$TEST_ROOT/state-notify" "$TEST_ROOT/notify.log"
+mkdir -p "$TEST_ROOT/z-notify" "$TEST_ROOT/state-notify"
+PATH="$TEST_ROOT/fake-bin:$PATH" \
+  FAKE_NOTIFY_LOG="$TEST_ROOT/notify.log" \
+  RAVN_HOME_REPOS_ROOT="$TEST_ROOT/z-notify" \
+  BARE_HOME="$TEST_ROOT/z-notify/.bare" \
+  WORKTREES_HOME="$TEST_ROOT/z-notify/repos" \
+  RAVN_WT_SYNC_STATE_DIR="$TEST_ROOT/state-notify" \
+  RAVN_WT_REPO_LIST_FILE="$TEST_ROOT/repos-notify.txt" \
+  "$BIN" sync --github --config "$TEST_ROOT/sync-notify.conf" > /dev/null
+[[ -s $TEST_ROOT/notify.log ]] || fail "expected notify-send to be called on clone"
+grep -Fq "Clonados: gamma" "$TEST_ROOT/notify.log" || fail "notification missing cloned repo name: $(cat "$TEST_ROOT/notify.log")"
+
+# 9c. Fast-forward notification lists updated repo name
+printf 'gamma-v2\n' > "$TEST_ROOT/seed-gamma/file.txt"
+git -C "$TEST_ROOT/seed-gamma" commit -q -am "gamma v2"
+git -C "$TEST_ROOT/seed-gamma" push -q origin main
+printf '%s\t2001\t2026-12-16T02:00:00Z\n' "$TEST_ROOT/remotes/gamma.git" > "$TEST_ROOT/repos-notify.txt"
+rm -f "$TEST_ROOT/notify.log"
+PATH="$TEST_ROOT/fake-bin:$PATH" \
+  FAKE_NOTIFY_LOG="$TEST_ROOT/notify.log" \
+  RAVN_HOME_REPOS_ROOT="$TEST_ROOT/z-notify" \
+  BARE_HOME="$TEST_ROOT/z-notify/.bare" \
+  WORKTREES_HOME="$TEST_ROOT/z-notify/repos" \
+  RAVN_WT_SYNC_STATE_DIR="$TEST_ROOT/state-notify" \
+  RAVN_WT_REPO_LIST_FILE="$TEST_ROOT/repos-notify.txt" \
+  "$BIN" sync --github --config "$TEST_ROOT/sync-notify.conf" > /dev/null
+grep -Fq "Actualizados (ff): gamma" "$TEST_ROOT/notify.log" || fail "notification missing ff repo name: $(cat "$TEST_ROOT/notify.log")"
+
+# 9d. Spec list formatting preserves owner/repo and caps at 5 with (+N más)
+fmt_out="$(
+  RUNTIME_DIR="$REPO_ROOT/runtime" bash -c '
+    source "$RUNTIME_DIR/lib/github_sync.sh"
+    _gs_format_spec_list 5 \
+      "robert-flo/r1" "robert-flo/r2" "robert-flo/r3" \
+      "robert-flo/r4" "robert-flo/r5" "robert-flo/r6" "robert-flo/r7"
+  '
+)"
+[[ $fmt_out == "robert-flo/r1, robert-flo/r2, robert-flo/r3, robert-flo/r4, robert-flo/r5 (+2 más)" ]] ||
+  fail "unexpected formatted spec list: $fmt_out"
+
+printf 'ravn-git-bare-clone --github sync (cache + githubId rename + cooldown + notify): passed\n'
