@@ -10,6 +10,9 @@ fi
 readonly _RENAME_MIGRATE_SOURCED=1
 
 declare -A _RAVN_GH_LOOKUP_CACHE=()
+# Set by adopt_github_id_layout for the clone caller (must not run in a subshell).
+export ADOPT_LAYOUT_BARE=""
+export ADOPT_LAYOUT_WT=""
 
 # Normalize a clone URL / owner/repo / path to a comparable identity string.
 # GitHub forms (github.com and common SSH host aliases) → owner/repo (lowercase).
@@ -740,6 +743,7 @@ adopt_github_id_layout() {
   stamp_bare_github_id "$bare_dir" "$req_id"
   ADOPT_LAYOUT_BARE="$bare_dir"
   ADOPT_LAYOUT_WT="$worktrees_dir"
+  return 0
 }
 
 # Identity-only migrate for local/file remotes (same origin URL, different basename).

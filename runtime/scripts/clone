@@ -526,9 +526,9 @@ clone_repository() {
   fi
   local stamp_id="${RAVN_WT_GITHUB_ID:-}"
   if [[ -z $stamp_id ]]; then
-    local stamp_lookup="" stamp_status="" stamp_full=""
+    local stamp_lookup="" stamp_status=""
     stamp_lookup="$(gh_lookup_repo "$(normalize_remote_identity "$repo_url")")"
-    IFS=$'\t' read -r stamp_status stamp_id stamp_full <<< "$stamp_lookup"
+    IFS=$'\t' read -r stamp_status stamp_id _ <<< "$stamp_lookup"
     [[ $stamp_status == "ok" ]] || stamp_id=""
   fi
   stamp_bare_github_id "$bare_dir" "$stamp_id"

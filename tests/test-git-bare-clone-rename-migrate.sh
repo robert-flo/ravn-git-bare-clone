@@ -502,7 +502,6 @@ git --git-dir="$BARE_HOME/gone.git" remote set-url origin "git@github.com:acme/g
 git --git-dir="$BARE_HOME/gone.git" config ravn.githubId 4041
 set +e
 "$BIN" clone "acme/gone" > "$CASE13/out" 2> "$CASE13/err"
-rc13=$?
 set -e
 [[ -d $BARE_HOME/gone.git ]] || fail "case13: 404 deleted the local bare"
 [[ -d $WORKTREES_HOME/gone ]] || fail "case13: 404 deleted worktrees"
@@ -534,7 +533,11 @@ GIT_CONFIG_VALUE_0="git@github.com:acme/widget.git" \
 # ── Case 15: --no-rename-migrate reuses stamped id, aligns URL, no duplicate ──
 CASE15="$TEST_ROOT/case15"
 mkdir -p "$CASE15/home" "$CASE15/bin" "$CASE15/bare" "$CASE15/work" "$CASE15/remotes"
-printf '#!/usr/bin/env bash\nprintf %%s\\n "$*" >> "${GH_LOG:?}"\nexit 1\n' > "$CASE15/bin/gh"
+cat > "$CASE15/bin/gh" << 'EOF_GH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${GH_LOG:?}"
+exit 1
+EOF_GH
 chmod +x "$CASE15/bin/gh"
 seed_origin "$CASE15/remotes/alpha.git" "$CASE15/seed"
 export BARE_HOME="$CASE15/bare" WORKTREES_HOME="$CASE15/work" HOME="$CASE15/home"
