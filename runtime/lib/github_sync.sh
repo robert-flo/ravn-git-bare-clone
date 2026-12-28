@@ -471,7 +471,7 @@ _gs_cmd_list() {
 _gs_cmd_status() {
   local bare_count=0 wt_count=0
   if [[ -d $BARE_HOME ]]; then
-    bare_count="$(find "$BARE_HOME" -maxdepth 2 -type d -name '*.git' 2> /dev/null | wc -l | tr -d ' ')"
+    bare_count="$(find "$BARE_HOME" \( -type d -o -type l \) -name '*.git' -prune -print 2> /dev/null | wc -l | tr -d ' ')"
   fi
   if [[ -d $WORKTREES_HOME ]]; then
     wt_count="$(find "$WORKTREES_HOME" -maxdepth 6 -type f -name '.git' -exec grep -l '/worktrees/' {} + 2> /dev/null | wc -l | tr -d ' ')"
@@ -585,26 +585,32 @@ _gs_cmd_sync() {
     return 0
   fi
 
-  # Build O(1) local bare index once (by ravn.githubId and by normalized remote identity)
+  # Index local bares (flat + nested) by stamped githubId and by origin label.
   local -A bare_by_id=()
   local -A bare_by_identity=()
+  local -A ambiguous_ids=()
   if [[ -d $BARE_HOME ]]; then
     local cand_bare cand_id cand_ident
     while IFS= read -r cand_bare; do
       [[ -d $cand_bare ]] || continue
       cand_bare="$(realpath -m -- "$cand_bare")"
-      cand_id="$(git --git-dir="$cand_bare" config --get ravn.githubId 2> /dev/null || true)"
-      [[ -n $cand_id ]] && bare_by_id["$cand_id"]="$cand_bare"
+      cand_id="$(stamped_bare_github_id "$cand_bare")"
+      if [[ -n $cand_id ]]; then
+        if [[ -n ${bare_by_id[$cand_id]:-} && ${bare_by_id[$cand_id]} != "$cand_bare" ]]; then
+          ambiguous_ids["$cand_id"]=1
+        fi
+        bare_by_id["$cand_id"]="$cand_bare"
+      fi
       cand_ident="$(bare_remote_identity "$cand_bare" || true)"
       [[ -n $cand_ident ]] && bare_by_identity["${cand_ident,,}"]="$cand_bare"
-    done < <(find "$BARE_HOME" -maxdepth 2 -type d -name '*.git' 2> /dev/null)
+    done < <(iter_local_bare_dirs)
   fi
 
-  # O(1) rename migration (via ravn.githubId) + githubId stamping + pushed_at cache filtering
+  # Same classification as clone: match by githubId even when origin still has the old owner prefix.
   local -a to_sync=()
   local -A renamed_specs=()
   local tot_cached=0 tot_renamed=0
-  local norm_url spec_ident existing_bare old_bare new_bare new_wt scoped_paths repo_name
+  local norm_url spec_ident existing_bare old_bare new_bare new_wt scoped_paths repo_name old_name
   for spec in "${repo_specs[@]}"; do
     gh_id="${repo_id_map[$spec]:-}"
     pushed_at="${repo_pushed_map[$spec]:-}"
@@ -613,22 +619,32 @@ _gs_cmd_sync() {
     spec_ident="${spec_ident,,}"
     existing_bare="${bare_by_identity[$spec_ident]:-}"
 
-    # Check O(1) rename by numeric GitHub ID when target bare doesn't exist yet
-    if [[ -z $existing_bare && -n $gh_id && -n ${bare_by_id[$gh_id]:-} ]]; then
+    if [[ -n $gh_id && -n ${ambiguous_ids[$gh_id]:-} ]]; then
+      _gs_log ERROR "$spec: varios bares locales con githubId=$gh_id; no se migra ni se clona un duplicado"
+    fi
+
+    if [[ -n $gh_id && -n ${bare_by_id[$gh_id]:-} && -z ${ambiguous_ids[$gh_id]:-} ]]; then
       old_bare="${bare_by_id[$gh_id]}"
       repo_name="$(basename "$norm_url" .git)"
       new_bare="$(realpath -m -- "$BARE_HOME/$repo_name.git")"
       new_wt="$(realpath -m -- "$WORKTREES_HOME/$repo_name")"
+      old_name="$(basename "$old_bare" .git)"
       if scoped_paths="$(owner_scoped_paths "$spec" "$new_bare" "$new_wt" "$WORKTREES_HOME" 2> /dev/null)"; then
         IFS=$'\t' read -r new_bare new_wt <<< "$scoped_paths"
         new_bare="$(realpath -m -- "$new_bare")"
         new_wt="$(realpath -m -- "$new_wt")"
       fi
 
-      if ((GS_DRY_RUN == 1)); then
+      if [[ $old_bare == "$new_bare" || ${old_name,,} == "${repo_name,,}" ]]; then
+        existing_bare="$old_bare"
+        if ((GS_DRY_RUN == 0)); then
+          migrate_bare_by_github_id "$old_bare" "$new_bare" "$new_wt" "$WORKTREES_HOME" "$norm_url" || true
+        fi
+      elif ((GS_DRY_RUN == 1)); then
         _gs_log INFO "[dry-run] migrar rename por githubId=$gh_id: $old_bare -> $new_bare ($spec)"
         tot_renamed=$((tot_renamed + 1))
         renamed_specs["$spec"]=1
+        existing_bare="$old_bare"
       elif migrate_bare_by_github_id "$old_bare" "$new_bare" "$new_wt" "$WORKTREES_HOME" "$norm_url"; then
         _gs_log OK "$spec: migrado por githubId=$gh_id ($old_bare -> $new_bare)"
         bare_by_id["$gh_id"]="$new_bare"
@@ -636,15 +652,15 @@ _gs_cmd_sync() {
         existing_bare="$new_bare"
         tot_renamed=$((tot_renamed + 1))
         renamed_specs["$spec"]=1
+      else
+        existing_bare="$old_bare"
       fi
     fi
 
     # Stamp ravn.githubId on existing matched bare if missing
     if [[ -n $existing_bare && -n $gh_id && $GS_DRY_RUN -eq 0 ]]; then
-      if [[ -z ${bare_by_id[$gh_id]:-} ]]; then
-        git --git-dir="$existing_bare" config ravn.githubId "$gh_id" 2> /dev/null || true
-        bare_by_id["$gh_id"]="$existing_bare"
-      fi
+      stamp_bare_github_id "$existing_bare" "$gh_id"
+      bare_by_id["$gh_id"]="$existing_bare"
     fi
 
     # Skip via pushed_at cache when incremental, pushed_at unchanged, bare exists, and not renamed

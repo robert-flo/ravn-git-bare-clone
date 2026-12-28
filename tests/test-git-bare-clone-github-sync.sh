@@ -239,4 +239,17 @@ fmt_out="$(
 [[ $fmt_out == "robert-flo/r1, robert-flo/r2, robert-flo/r3, robert-flo/r4, robert-flo/r5 (+2 más)" ]] ||
   fail "unexpected formatted spec list: $fmt_out"
 
+# 10. Same githubId under two owner prefixes must not duplicate the bare
+create_remote delta
+git clone --bare "$TEST_ROOT/remotes/delta.git" "$ZROOT/.bare/delta.git" > /dev/null 2>&1
+git --git-dir="$ZROOT/.bare/delta.git" remote set-url origin "git@github.com:old-owner/delta.git"
+git --git-dir="$ZROOT/.bare/delta.git" config ravn.githubId 3001
+printf '%s\t3001\t2026-12-16T01:00:00Z\n' "$TEST_ROOT/remotes/delta.git" > "$TEST_ROOT/repos.txt"
+dup_out="$(run_fleet --cooldown 0 --force 2>&1)"
+delta_bares="$(find "$ZROOT/.bare" -name 'delta.git' -prune -print | wc -l | tr -d ' ')"
+[[ $delta_bares == 1 ]] || fail "same githubId cloned twice: $delta_bares ($dup_out)"
+[[ -d $ZROOT/.bare/delta.git ]] || fail "delta bare missing after fleet reuse"
+[[ $(git --git-dir="$ZROOT/.bare/delta.git" config --get ravn.githubId) == "3001" ]] ||
+  fail "delta githubId lost on fleet reuse"
+
 printf 'ravn-git-bare-clone --github sync (cache + githubId rename + cooldown + notify): passed\n'

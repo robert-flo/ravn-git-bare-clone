@@ -366,7 +366,8 @@ clone_repository() {
   local bare_existed=0
   local scoped_paths=""
   local reused_paths=""
-  local scoped=0
+  local adopt_no_move=0
+  local adopted=0
   local total_steps=5
   local -a branches=()
   local -a created=()
@@ -391,23 +392,29 @@ clone_repository() {
   bare_dir="$(realpath -m -- "$bare_dir")"
   worktrees_dir="$(realpath -m -- "$worktrees_dir")"
 
-  # Rename migrate (old bare/worktrees → requested name) before sync/skip/fresh-clone.
-  # If the flat name belongs to another owner, namespace by owner instead of dying.
-  if scoped_paths="$(owner_scoped_paths "$repository" "$bare_dir" "$worktrees_dir" "$worktrees_base")"; then
+  # Identity: GitHub repos.id first (reuse / owner transfer / confirmed rename).
+  # Owner-scoped paths only when the flat name is occupied by another id.
+  adopt_no_move=$no_rename_migrate
+  ((dry_run == 1)) && adopt_no_move=1
+  ADOPT_LAYOUT_BARE=""
+  ADOPT_LAYOUT_WT=""
+  if adopt_github_id_layout "$repository" "$bare_dir" "$worktrees_dir" "$worktrees_base" "$adopt_no_move"; then
+    bare_dir="$(realpath -m -- "$ADOPT_LAYOUT_BARE")"
+    worktrees_dir="$(realpath -m -- "$ADOPT_LAYOUT_WT")"
+    adopted=1
+  elif scoped_paths="$(owner_scoped_paths "$repository" "$bare_dir" "$worktrees_dir" "$worktrees_base")"; then
     IFS=$'\t' read -r bare_dir worktrees_dir <<< "$scoped_paths"
     bare_dir="$(realpath -m -- "$bare_dir")"
     worktrees_dir="$(realpath -m -- "$worktrees_dir")"
-    scoped=1
-    print_warn "Nombre plano ocupado por otro dueño; uso rutas por dueño: ${GRAY}$bare_dir${NC}"
+    print_warn "Nombre plano ocupado por otro id; uso rutas por dueño: ${GRAY}$bare_dir${NC}"
   elif reused_paths="$(existing_nested_paths "$repository" "$bare_dir" "$worktrees_base")"; then
     IFS=$'\t' read -r bare_dir worktrees_dir <<< "$reused_paths"
     bare_dir="$(realpath -m -- "$bare_dir")"
     worktrees_dir="$(realpath -m -- "$worktrees_dir")"
-    scoped=1
     print_info "Reutilizo el bare anidado por dueño: ${GRAY}$bare_dir${NC}"
   fi
-  if ((no_rename_migrate == 0 && dry_run == 0)); then
-    maybe_migrate_renamed_repository "$repository" "$bare_dir" "$worktrees_dir" "$worktrees_base" "$scoped"
+  if ((adopted == 0 && no_rename_migrate == 0 && dry_run == 0)); then
+    maybe_migrate_renamed_repository "$repository" "$bare_dir" "$worktrees_dir" "$worktrees_base"
   fi
 
   if [[ ! -d $bare_dir && -e $worktrees_dir ]]; then
@@ -517,9 +524,14 @@ clone_repository() {
   if [[ -g $BARE_HOME ]]; then
     git --git-dir="$bare_dir" config core.sharedRepository group 2> /dev/null || true
   fi
-  if [[ -n ${RAVN_WT_GITHUB_ID:-} ]]; then
-    git --git-dir="$bare_dir" config ravn.githubId "$RAVN_WT_GITHUB_ID" 2> /dev/null || true
+  local stamp_id="${RAVN_WT_GITHUB_ID:-}"
+  if [[ -z $stamp_id ]]; then
+    local stamp_lookup="" stamp_status=""
+    stamp_lookup="$(gh_lookup_repo "$(normalize_remote_identity "$repo_url")")"
+    IFS=$'\t' read -r stamp_status stamp_id _ <<< "$stamp_lookup"
+    [[ $stamp_status == "ok" ]] || stamp_id=""
   fi
+  stamp_bare_github_id "$bare_dir" "$stamp_id"
 
   if ((bare_existed == 1 && ff_only == 1)); then
     print_section "${ICON_ARROW} [${total_steps}/${total_steps}] Fast-forwarding clean worktrees"
